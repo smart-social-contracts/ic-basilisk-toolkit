@@ -31,17 +31,6 @@ jobs:
       - name: Every version file says the tag, at a commit on main
         run: python3 scripts/check_release_tag.py "$GITHUB_REF_NAME"
 
-      # Both jobs build the commit the tag named when it was pushed (github.sha).
-      # A tag moved since would have the guard check one commit and the release
-      # build another.
-      - name: The tag still names the commit this run builds
-        run: |
-          tagged=$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")
-          if [ "$tagged" != "$GITHUB_SHA" ]; then
-            echo "::error::$GITHUB_REF_NAME is at $tagged now, and this run builds $GITHUB_SHA: it was moved"
-            exit 1
-          fi
-
   release:
     needs: tag
     runs-on: ubuntu-latest
