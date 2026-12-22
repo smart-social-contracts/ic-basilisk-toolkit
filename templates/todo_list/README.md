@@ -127,7 +127,7 @@ with `enable_public_read` — no Cedar file bundling required at runtime.
 
 ## Two identities (cross-user test)
 
-Uses **icp** identities (dfx identities are separate — icp identities drive the caller):
+Each user is an **icp** identity; the default identity is the caller:
 
 ```bash
 icp identity new alice
@@ -149,7 +149,7 @@ icp canister call todo_list __shell__ '("lst = TodoList.load('"'"'1'"'"'); lst.t
 `make deploy` download it.
 - `basilisk.sandbox` **must be present** in the installed `ic-basilisk`. If the PyPI
 build lacks it, install from a local checkout: `pip install -e ../../../basilisk`.
-- `TERM=xterm` (or `xterm-256color`) on headless terminals — dfx/icp TUI needs
+- `TERM=xterm` (or `xterm-256color`) on headless terminals — the icp TUI needs
 a real terminal type; `scripts/test_local.py` sets this automatically.
 - **No** `json` **in the sandbox** — the subinterpreter has a restricted stdlib; use
 `repr()` for debugging output inside `__shell__`.

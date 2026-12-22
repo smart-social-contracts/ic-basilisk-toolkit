@@ -15,8 +15,9 @@ from typing import Any, Dict, List, Optional, Union
 
 _MISSING = (
     "_basilisk_cedar is unavailable. It exists only in a canister built on the "
-    "Cedar template artifact; select it in dfx.json, or run authorization "
-    "checks outside the canister with the cedar CLI."
+    "Cedar template artifact; build with BASILISK_TEMPLATE_WASM pointing at it "
+    "(see templates/todo_list), or run authorization checks outside the canister "
+    "with the cedar CLI."
 )
 
 

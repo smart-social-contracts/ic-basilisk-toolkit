@@ -310,7 +310,7 @@ def _format_exec_error(text: str, *, verbose: bool | None = None) -> str:
     return _format_repl_error(_strip_icp_error_prefix(text) or text)
 
 
-def _is_transient_dfx_error(stderr: str) -> bool:
+def _is_transient_icp_error(stderr: str) -> bool:
     s = (stderr or "").lower()
     transient_markers = [
         "temporary failure in name resolution",
@@ -359,7 +359,7 @@ def _icp_call_cmd(
     return cmd
 
 
-def _run_dfx_with_retries(
+def _run_icp_with_retries(
     cmd: list[str],
     *,
     timeout_s: int,
@@ -378,7 +378,7 @@ def _run_dfx_with_retries(
         last = r
         if r.returncode == 0:
             return r
-        if not _is_transient_dfx_error(r.stderr):
+        if not _is_transient_icp_error(r.stderr):
             return r
         if attempt >= attempts - 1:
             return r
@@ -393,7 +393,7 @@ def canister_query(method: str, arg: str, canister: str, network: str = None) ->
     cmd.extend([canister, method, arg, "--query"])
 
     try:
-        r = _run_dfx_with_retries(cmd, timeout_s=30)
+        r = _run_icp_with_retries(cmd, timeout_s=30)
         if r.returncode != 0:
             return f"[icp error] {r.stderr.strip()}"
         return _parse_candid(r.stdout)
@@ -410,7 +410,7 @@ def canister_exec(code: str, canister: str, network: str = None) -> str:
     cmd.extend([canister, "__shell__", f'("{escaped}")'])
 
     try:
-        r = _run_dfx_with_retries(cmd, timeout_s=120)
+        r = _run_icp_with_retries(cmd, timeout_s=120)
         if r.returncode != 0:
             return _format_exec_error(r.stderr.strip() or r.stdout.strip())
         return _parse_candid(r.stdout)
@@ -433,7 +433,7 @@ def canister_browse(action: str, canister: str, network: str = None, **kwargs) -
     cmd.extend([canister, "__browse__", f'("{escaped}")'])
 
     try:
-        r = _run_dfx_with_retries(cmd, timeout_s=30)
+        r = _run_icp_with_retries(cmd, timeout_s=30)
         if r.returncode != 0:
             return {"error": r.stderr.strip()}
         raw = _parse_candid(r.stdout)
@@ -456,7 +456,7 @@ def canister_cedar(action: str, canister: str, network: str = None) -> dict:
     cmd.extend([canister, "__cedar__", f'("{escaped}")'])
 
     try:
-        r = _run_dfx_with_retries(cmd, timeout_s=30)
+        r = _run_icp_with_retries(cmd, timeout_s=30)
         if r.returncode != 0:
             return {"error": r.stderr.strip()}
         raw = _parse_candid(r.stdout)
@@ -2011,7 +2011,7 @@ def _wallet_balance(
     )
 
     try:
-        r = _run_dfx_with_retries(cmd, timeout_s=30)
+        r = _run_icp_with_retries(cmd, timeout_s=30)
         if r.returncode != 0:
             return f"[icp error] {r.stderr.strip()}"
         # icp prints candid, e.g. "(1_000_000 : nat)".
@@ -2204,7 +2204,7 @@ def _wallet_result(canister: str, network: str) -> str:
 def _parse_index_candid(text: str) -> dict:
     """Parse the icp candid-text response of get_account_transactions.
 
-    Returns a structure shaped like the legacy dfx ``--output json`` form:
+    Returns a structure shaped like the JSON form the call used to return:
     ``{"Ok": {"transactions": [{"id", "transaction": {...}}]}}`` or
     ``{"Err": <raw>}``. opt fields are rendered as 0- or 1-element lists.
     """
@@ -2286,7 +2286,7 @@ def _wallet_history(
     )
 
     try:
-        r = _run_dfx_with_retries(cmd, timeout_s=30)
+        r = _run_icp_with_retries(cmd, timeout_s=30)
         if r.returncode != 0:
             return f"[icp error] {r.stderr.strip()}"
     except subprocess.TimeoutExpired:
@@ -3279,7 +3279,7 @@ def _wget(url: str, dest: str, canister: str, network: str) -> str:
     cmd.extend([canister, "download_to_file", f'("{escaped_url}", "{escaped_dest}")'])
 
     try:
-        r = _run_dfx_with_retries(cmd, timeout_s=120)
+        r = _run_icp_with_retries(cmd, timeout_s=120)
         if r.returncode != 0:
             return f"[icp error] {r.stderr.strip()}"
         return _parse_candid(r.stdout)
