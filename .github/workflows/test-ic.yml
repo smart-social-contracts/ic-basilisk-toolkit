@@ -1,19 +1,21 @@
-# IC Tests — Basilisk Toolkit features against a live canister on IC mainnet.
-# Tests tasks, wallet, crypto, fx, vetkeys, shell magic commands, database, etc.
-# The workflow builds the toolkit test canister WASM (with ic-python-db bundled),
-# installs it on the test canister, runs all test shards, then stops the canister.
-# Deployed/driven with icp-cli.
+# IC Tests — Basilisk Toolkit features (tasks, wallet, crypto, fx, vetkeys,
+# shell magic commands, database, guards) against the toolkit test canister.
+# build-test-canister builds tests/test_canister (with ic-python-db bundled)
+# from the checked-out sources once. Each shard starts a local network in its
+# job, installs that canister there and runs its tests against it. Nothing
+# here needs a key or a live canister.
+#
+# Tests marked `mainnet` call canisters that only IC mainnet has and are left
+# out; README.md ("IC tests") says how to run them by hand.
 
 name: IC Tests
 
 env:
     PYTHON_VERSION: "3.13"
-    CANISTER_ID: "ru4ga-siaaa-aaaai-q7f3a-cai"
-    NETWORK: "ic"
-
-concurrency:
-    group: toolkit-ic-tests-mainnet
-    cancel-in-progress: true
+    # The canister is built with this basilisk, on that release's own template: its sha256 is
+    # the one basilisk's signed checksums.txt for v0.17.0 lists.
+    BASILISK_VERSION: "0.17.0"
+    BASILISK_TEMPLATE_SHA256: "3a73d2eae0e24c1dc289e8de786a4a5486b32bd85f4e3866f2ece37040860595"
 
 on:
     pull_request:
@@ -25,63 +27,34 @@ on:
                 required: false
                 type: string
                 default: ""
-            canister:
-                description: "Canister ID to test against"
-                required: false
-                type: string
-                default: "ru4ga-siaaa-aaaai-q7f3a-cai"
-            network:
-                description: "IC network"
-                required: false
-                type: choice
-                default: ic
-                options:
-                    - ic
-                    - local
+
+permissions:
+    contents: read
 
 jobs:
-    setup-ic-canister:
+    build-test-canister:
         runs-on: ubuntu-latest
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+              with:
+                  persist-credentials: false
 
             - name: Set up Python
-              uses: actions/setup-python@v5
+              uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
               with:
                   python-version: ${{ env.PYTHON_VERSION }}
 
-            - uses: actions/setup-node@v4
-              with:
-                  node-version: "22"
-
-            - name: Install icp-cli + ic-wasm
-              run: npm install -g @icp-sdk/icp-cli@0.2.7 @icp-sdk/ic-wasm
-
-            - name: Import deploy identity
-              env:
-                  IC_IDENTITY_PEM: ${{ secrets.IC_IDENTITY_PEM }}
-              run: |
-                  if [ -z "$IC_IDENTITY_PEM" ]; then
-                      echo "::error::IC_IDENTITY_PEM secret is not set."; exit 1
-                  fi
-                  umask 077
-                  printf '%s' "$IC_IDENTITY_PEM" > /tmp/ci-identity.pem
-                  icp identity import ci-deploy --from-pem /tmp/ci-identity.pem --storage plaintext
-                  rm -f /tmp/ci-identity.pem
-                  icp identity default ci-deploy
-
             - name: Install basilisk
               run: |
-                  pip install ic-basilisk
+                  pip install "ic-basilisk==${BASILISK_VERSION}"
 
-            - name: Pre-download canister template
+            - name: Fetch and check the canister template
               run: |
-                  VERSION=$(python3 -c "import basilisk; print(basilisk.__version__)")
-                  TEMPLATE_DIR="$HOME/.config/basilisk/${VERSION}"
-                  mkdir -p "$TEMPLATE_DIR"
-                  curl -Lf "https://github.com/smart-social-contracts/basilisk/releases/download/cpython-wasm-3.13.0/cpython_canister_template.wasm" \
-                    -o "$TEMPLATE_DIR/cpython_canister_template.wasm"
-                  echo "Template cached at $TEMPLATE_DIR/cpython_canister_template.wasm ($(du -sh "$TEMPLATE_DIR/cpython_canister_template.wasm" | cut -f1))"
+                  template="$RUNNER_TEMP/cpython_canister_template.wasm"
+                  curl -Lf "https://github.com/smart-social-contracts/basilisk/releases/download/v${BASILISK_VERSION}/cpython_canister_template.wasm" \
+                    -o "$template"
+                  echo "${BASILISK_TEMPLATE_SHA256}  $template" | sha256sum --strict -c -
+                  echo "BASILISK_TEMPLATE_WASM=$template" >> "$GITHUB_ENV"
 
             - name: Build test canister WASM
               working-directory: tests/test_canister
@@ -90,21 +63,15 @@ jobs:
                   CANISTER_CANDID_PATH=./shell_test.did python -m basilisk shell_test src/main.py
                   ls -la .basilisk/shell_test/shell_test.wasm
 
-            - name: Reinstall canister with fresh WASM
-              working-directory: tests/test_canister
-              run: |
-                  echo "Stopping canister $CANISTER_ID..."
-                  icp canister stop "$CANISTER_ID" -n "$NETWORK" --identity ci-deploy 2>/dev/null || true
-                  sleep 3
-                  echo "Reinstalling canister with fresh WASM..."
-                  icp canister install "$CANISTER_ID" --mode reinstall -y -n "$NETWORK" --identity ci-deploy --wasm .basilisk/shell_test/shell_test.wasm
-                  echo "Starting canister..."
-                  icp canister start "$CANISTER_ID" -n "$NETWORK" --identity ci-deploy
-                  echo "Verifying canister is reachable..."
-                  icp canister call "$CANISTER_ID" status -n "$NETWORK" --identity ci-deploy
+            - name: Hand the WASM to the test shards
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+              with:
+                  name: shell-test-wasm
+                  path: tests/test_canister/.basilisk/shell_test/shell_test.wasm
+                  if-no-files-found: error
 
     ic-tests:
-        needs: setup-ic-canister
+        needs: build-test-canister
         runs-on: ubuntu-latest
         strategy:
             fail-fast: false
@@ -143,78 +110,73 @@ jobs:
                       pytest_args: tests/test_crypto.py
                     - shard: guards
                       pytest_args: tests/test_guards.py
-        env:
-            BASILISK_TEST_CANISTER: ${{ inputs.canister || 'ru4ga-siaaa-aaaai-q7f3a-cai' }}
-            BASILISK_TEST_NETWORK: ${{ inputs.network || 'ic' }}
         name: ic-tests (${{ matrix.shard }})
         timeout-minutes: 20
+        env:
+            # icp finds the test canister's local network through its project.
+            ICP_PROJECT_ROOT: ${{ github.workspace }}/tests/test_canister
+            BASILISK_TEST_NETWORK: local
+            # icp fetches its network launcher from the GitHub API, whose
+            # anonymous rate limit runners share.
+            ICP_CLI_GITHUB_TOKEN: ${{ github.token }}
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+              with:
+                  persist-credentials: false
 
-            - uses: actions/setup-node@v4
+            - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
               with:
                   node-version: "22"
 
             - name: Install icp-cli + ic-wasm
-              run: npm install -g @icp-sdk/icp-cli@0.2.7 @icp-sdk/ic-wasm
-
-            - name: Import deploy identity
-              env:
-                  IC_IDENTITY_PEM: ${{ secrets.IC_IDENTITY_PEM }}
-              run: |
-                  if [ -z "$IC_IDENTITY_PEM" ]; then
-                    echo "::error::IC_IDENTITY_PEM secret is not set."
-                    exit 1
-                  fi
-                  umask 077
-                  printf '%s' "$IC_IDENTITY_PEM" > /tmp/ci-identity.pem
-                  icp identity import ci-deploy --from-pem /tmp/ci-identity.pem --storage plaintext
-                  rm -f /tmp/ci-identity.pem
-                  icp identity default ci-deploy
+              run: npm install -g @icp-sdk/icp-cli@1.11.0 @icp-sdk/ic-wasm@1.0.0
 
             - name: Set up Python
-              uses: actions/setup-python@v5
+              uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
               with:
                   python-version: ${{ env.PYTHON_VERSION }}
 
             - name: Install dependencies
               run: |
-                  pip install ic-basilisk
+                  pip install "ic-basilisk==${BASILISK_VERSION}"
                   pip install -e .
                   pip install pytest asyncssh
 
-            - name: Run tests (${{ matrix.shard }})
-              run: |
-                  FILTER="${{ inputs.test_filter }}"
-                  if [ -n "$FILTER" ]; then
-                    PYTHONPATH=. python -m pytest tests/ -v -k "$FILTER" --ignore=tests/test_canister -o "addopts="
-                  else
-                    PYTHONPATH=. python -m pytest ${{ matrix.pytest_args }} -v -o "addopts="
-                  fi
-
-    teardown-ic-canister:
-        needs: ic-tests
-        if: always()
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/setup-node@v4
+            # icp.yaml installs the prebuilt WASM from this path.
+            - name: Download the test canister WASM
+              uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
               with:
-                  node-version: "22"
+                  name: shell-test-wasm
+                  path: tests/test_canister/.basilisk/shell_test
 
-            - name: Install icp-cli
-              run: npm install -g @icp-sdk/icp-cli@0.2.7
+            # A throwaway key, made before the network starts so that the network
+            # gives it cycles. It creates the canister, so it is the controller
+            # the tests call as; test_guards.py makes its own non-controller.
+            - name: Create the controller identity
+              run: |
+                  icp identity new ci-controller --storage plaintext
+                  icp identity default ci-controller
+                  icp identity principal
 
-            - name: Import deploy identity
+            - name: Start a local network
+              run: icp network start -d
+
+            - name: Install the test canister
+              run: |
+                  icp deploy shell_test
+                  icp canister status shell_test
+                  # The tests skip when they cannot reach the canister: make sure
+                  # they can, the way they call it, before they run.
+                  CANISTER_ID="$(icp canister status shell_test --id-only)"
+                  icp canister call "$CANISTER_ID" status '()' -n local
+                  echo "BASILISK_TEST_CANISTER=$CANISTER_ID" >> "$GITHUB_ENV"
+
+            - name: Run tests (${{ matrix.shard }})
               env:
-                  IC_IDENTITY_PEM: ${{ secrets.IC_IDENTITY_PEM }}
+                  TEST_FILTER: ${{ inputs.test_filter }}
               run: |
-                  umask 077
-                  printf '%s' "$IC_IDENTITY_PEM" > /tmp/ci-identity.pem
-                  icp identity import ci-deploy --from-pem /tmp/ci-identity.pem --storage plaintext
-                  rm -f /tmp/ci-identity.pem
-                  icp identity default ci-deploy
-
-            - name: Stop canister
-              run: |
-                  echo "Stopping canister $CANISTER_ID on $NETWORK..."
-                  icp canister stop "$CANISTER_ID" -n "$NETWORK" --identity ci-deploy || true
+                  if [ -n "$TEST_FILTER" ]; then
+                    PYTHONPATH=. python -m pytest tests/ -v -rs -m "not mainnet" -k "$TEST_FILTER" --ignore=tests/test_canister -o "addopts="
+                  else
+                    PYTHONPATH=. python -m pytest ${{ matrix.pytest_args }} -v -rs -m "not mainnet" -o "addopts="
+                  fi

@@ -1269,20 +1269,29 @@ class TestTaskNameLookup:
         finally:
             _cleanup_task(tid, canister, network)
 
-    def test_name_lookup_prefers_latest(self, canister_reachable, canister, network):
-        """When multiple tasks share a name, lookup should prefer the latest (highest ID)."""
-        r1 = _task_magic("%task create _test_dup_name", canister, network)
+    def test_a_taken_name_creates_nothing(self, canister_reachable, canister, network):
+        """A second %task create with a name in use says which task has it, and changes nothing."""
+        r1 = _task_magic(
+            '%task create _test_dup_name --code "print(1)"', canister, network
+        )
         tid1 = _extract_task_id(r1)
-        r2 = _task_magic("%task create _test_dup_name", canister, network)
-        tid2 = _extract_task_id(r2)
-        assert tid1 and tid2
-        assert int(tid2) > int(tid1)
+        assert tid1
         try:
-            info = _task_magic("%task info _test_dup_name", canister, network)
-            assert f"Task {tid2}" in info
+            before = _task_magic(f"%task info {tid1}", canister, network)
+            r2 = _task_magic(
+                '%task create _test_dup_name --code "print(2)"', canister, network
+            )
+            assert (
+                r2 == f"Not created: the name '_test_dup_name' is taken by task {tid1}"
+            )
+            assert _task_magic(f"%task info {tid1}", canister, network) == before
+            listing = _task_magic("%task list", canister, network)
+            lines = [
+                line.strip() for line in listing.split("\n") if "_test_dup_name" in line
+            ]
+            assert len(lines) == 1 and lines[0].startswith(f"{tid1} |")
         finally:
             _cleanup_task(tid1, canister, network)
-            _cleanup_task(tid2, canister, network)
 
 
 # ===========================================================================

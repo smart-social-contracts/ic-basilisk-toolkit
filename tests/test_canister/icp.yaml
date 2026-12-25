@@ -2,8 +2,9 @@
 #
 # Toolkit IC-test canister — deployed with icp-cli (dfx is not used).
 # The Basilisk WASM is built out-of-band (CI / `python -m basilisk`) and
-# installed via the prebuilt recipe. candid:service metadata is embedded into
-# the WASM at build time by Basilisk.
+# installed via the prebuilt recipe. The WASM carries no candid:service
+# metadata (Basilisk writes the interface to shell_test.did only), so
+# `icp canister call` needs the arguments given, "()" for none.
 #
 # NOTE: the previous dfx.json also declared local ckbtc_ledger / ckbtc_indexer
 # canisters (downloaded ICRC-1 ledger + index WASMs) used only by the local

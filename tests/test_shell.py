@@ -210,13 +210,25 @@ class TestMagicCommands:
 
     def test_ls_root(self, canister_reachable, canister, network):
         """%ls should list the canister's root filesystem."""
+        exec_on_canister(
+            "with open('/_test_ls_root', 'w') as f: f.write('ls-root-test')",
+            canister,
+            network,
+        )
         result = magic_on_canister("%ls", canister, network)
-        assert result  # Should have some files from prior tests
+        assert "_test_ls_root" in result
 
     def test_ls_with_path(self, canister_reachable, canister, network):
         """%ls with a specific path should list that directory."""
-        result = magic_on_canister("%ls /", canister, network)
-        assert result
+        exec_on_canister(
+            "import os\n"
+            "os.makedirs('/_test_ls_dir', exist_ok=True)\n"
+            "with open('/_test_ls_dir/entry', 'w') as f: f.write('ls-path-test')",
+            canister,
+            network,
+        )
+        result = magic_on_canister("%ls /_test_ls_dir", canister, network)
+        assert "entry" in result
 
     def test_ls_nonexistent_dir(self, canister_reachable, canister, network):
         """%ls on a nonexistent path should report an error."""

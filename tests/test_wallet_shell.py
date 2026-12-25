@@ -5,7 +5,8 @@ Unit tests (TestParseSubaccount, TestCandidSubaccount, TestHandleWalletDispatch)
 run without a canister.
 
 Integration tests (TestWalletBalance, TestWalletHistory, TestWalletOneshot)
-run against a live canister on IC mainnet via icp.
+run against a deployed test canister via icp. Those marked `mainnet` query
+the ckBTC, ckUSDC and ckETH ledgers and indexes, which only IC mainnet has.
 """
 
 import os
@@ -202,11 +203,13 @@ class TestHandleWalletDispatch:
 class TestWalletBalance:
     """Test %wallet balance against a live canister."""
 
+    @pytest.mark.mainnet
     def test_ckbtc_balance(self, canister_reachable, canister, network):
         result = magic_on_canister("%wallet ckbtc balance", canister, network)
         assert "ckBTC" in result
         assert "e8" in result
 
+    @pytest.mark.mainnet
     def test_ckusdc_balance(self, canister_reachable, canister, network):
         result = magic_on_canister("%wallet ckusdc balance", canister, network)
         assert "ckUSDC" in result
@@ -217,11 +220,13 @@ class TestWalletBalance:
         assert "ICP" in result
         assert "e8" in result
 
+    @pytest.mark.mainnet
     def test_cketh_balance(self, canister_reachable, canister, network):
         result = magic_on_canister("%wallet cketh balance", canister, network)
         assert "ckETH" in result
         assert "e18" in result
 
+    @pytest.mark.mainnet
     def test_balance_with_subaccount(self, canister_reachable, canister, network):
         sub = "0000000000000000000000000000000000000000000000000000000000000001"
         result = magic_on_canister(
@@ -237,6 +242,7 @@ class TestWalletBalance:
         assert "Invalid" in result or "error" in result.lower()
 
 
+@pytest.mark.mainnet
 class TestWalletHistory:
     """Test %wallet history (on-chain Index canister query)."""
 
@@ -305,16 +311,19 @@ class TestWalletOneshot:
         assert rc == 0
         assert "Usage" in out
 
+    @pytest.mark.mainnet
     def test_oneshot_ckbtc_balance(self, canister_reachable, canister, network):
         out, err, rc = self._run_shell("%wallet ckbtc balance", canister, network)
         assert rc == 0
         assert "ckBTC" in out
 
+    @pytest.mark.mainnet
     def test_oneshot_ckusdc_balance(self, canister_reachable, canister, network):
         out, err, rc = self._run_shell("%wallet ckusdc balance", canister, network)
         assert rc == 0
         assert "ckUSDC" in out
 
+    @pytest.mark.mainnet
     def test_oneshot_history(self, canister_reachable, canister, network):
         out, err, rc = self._run_shell("%wallet ckbtc history", canister, network)
         assert rc == 0

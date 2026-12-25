@@ -13,6 +13,9 @@ Test categories:
   6. FXService.fetch_rate (async inter-canister call via %task)
   7. Edge cases and error handling
 
+Categories 4-6 call the XRC canister, which only IC mainnet has, so they are
+marked `mainnet`.
+
 Configuration:
     Set environment variables or use defaults:
         BASILISK_TEST_CANISTER  — canister ID (default: shell_test)
@@ -756,6 +759,7 @@ class TestFXServiceRateQueries:
 # ===========================================================================
 
 
+@pytest.mark.mainnet
 class TestXRCCanisterBinding:
     """Test calling the real XRC canister from the test canister."""
 
@@ -1082,6 +1086,7 @@ class TestXRCCanisterBinding:
 # ===========================================================================
 
 
+@pytest.mark.mainnet
 class TestFXServiceRefresh:
     """Test FXService.refresh() writing rates to the DB via async XRC calls."""
 
@@ -1268,6 +1273,7 @@ class TestFXServiceRefresh:
 # ===========================================================================
 
 
+@pytest.mark.mainnet
 class TestFXServiceFetchRate:
     """Test FXService.fetch_rate() for a single pair."""
 
