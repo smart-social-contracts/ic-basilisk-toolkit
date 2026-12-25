@@ -43,4 +43,4 @@ A scope key made with CryptoService.init_scope or %crypto init in 0.6.2 or earli
 - TaskManager arms each task once.
 - Cedar uids escape the ids they hold.
 - The vendored sandbox host refuses a non-finite number in a field with declared limits.
-- CI: actions pinned by commit, release tools by version, read-only tokens where nothing is written.
+- CI: the release, test and lint workflows use actions pinned by commit and check out with a read-only token; the release tools are pinned by version.
