@@ -545,6 +545,7 @@ _TASK_RESOLVE = (
     "            task = ManyToOne('Task', 'executions')\n"
     "            status = String(max_length=50, default='idle')\n"
     "            result = String(max_length=5000)\n"
+    "            started_at = Integer(default=0)\n"
     "        class TaskStep(Entity, TimestampedMixin):\n"
     "            call = OneToOne('Call', 'task_step')\n"
     "            status = String(max_length=32, default='pending')\n"
@@ -1142,25 +1143,6 @@ def _fs_df_code() -> str:
 # %task subcommand handlers — each returns Python code to exec on canister
 # ---------------------------------------------------------------------------
 
-# Helper snippet: convert IC nanosecond timestamp to UTC string.
-_FMT_NS = (
-    "def _fmt_ns(ns):\n"
-    "    if not ns: return ''\n"
-    "    s = ns // 1_000_000_000\n"
-    "    d = s // 86400; r = s % 86400\n"
-    "    h = r // 3600; r %= 3600\n"
-    "    m = r // 60; sec = r % 60\n"
-    "    y = 1970; md = [31,28,31,30,31,30,31,31,30,31,30,31]\n"
-    "    while True:\n"
-    "        yd = 366 if (y%4==0 and (y%100!=0 or y%400==0)) else 365\n"
-    "        if d < yd: break\n"
-    "        d -= yd; y += 1\n"
-    "    md[1] = 29 if (y%4==0 and (y%100!=0 or y%400==0)) else 28\n"
-    "    mo = 0\n"
-    "    while mo < 12 and d >= md[mo]: d -= md[mo]; mo += 1\n"
-    "    return f'{y:04}-{mo+1:02}-{d+1:02} {h:02}:{m:02}:{sec:02} UTC'\n"
-)
-
 # Helper snippet: convert seconds timestamp to UTC string.
 _FMT_S = (
     "def _fmt_s(s):\n"
@@ -1179,13 +1161,15 @@ _FMT_S = (
     "    return f'{y:04}-{mo+1:02}-{d+1:02} {h:02}:{m:02}:{sec:02} UTC'\n"
 )
 
-# Helper snippet: get latest execution timestamp for a task.
+# Helper snippet: the start time of a task's latest execution, or '' if none has one.
+# The time is the execution's started_at (seconds): the database keeps no other time
+# of it, and executions stored before it was declared have none.
 _LAST_EXEC_TS = (
     "def _last_exec_ts(_task):\n"
     "    _exs = list(_task.executions)\n"
     "    if not _exs: return ''\n"
-    "    _latest = max((getattr(e, '_timestamp_created', 0) or 0) for e in _exs)\n"
-    "    return _fmt_ns(_latest)\n"
+    "    _latest = max((getattr(e, 'started_at', 0) or 0) for e in _exs)\n"
+    "    return _fmt_s(_latest)\n"
 )
 
 # Helper snippet: resolve a task by ID or name.
@@ -1205,7 +1189,7 @@ def _task_list_code() -> str:
     return (
         _TASK_RESOLVE
         + _TASK_UNAVAILABLE
-        + _FMT_NS
+        + _FMT_S
         + _LAST_EXEC_TS
         + "if 'Task' in dir():\n"
         "    _any = False\n"
@@ -1440,7 +1424,7 @@ def _task_info_code(tid: str) -> str:
     return (
         _TASK_RESOLVE
         + _TASK_UNAVAILABLE
-        + _FMT_NS
+        + _FMT_S
         + _LAST_EXEC_TS
         + "if 'Task' in dir():\n"
         + _TASK_FIND.format(tid=esc_tid)
@@ -1479,7 +1463,6 @@ def _task_log_code(tid: str) -> str:
     return (
         _TASK_RESOLVE
         + _TASK_UNAVAILABLE
-        + _FMT_NS
         + _FMT_S
         + "if 'Task' in dir():\n"
         + _TASK_FIND.format(tid=esc_tid)
@@ -1503,7 +1486,7 @@ def _task_log_code(tid: str) -> str:
         "                _res = (_e.result or '')[:200]\n"
         "                if len(_e.result or '') > 200: _res += '...'\n"
         "                _sa = getattr(_e, 'started_at', 0) or 0\n"
-        "                _dt = _fmt_s(_sa) if _sa else _fmt_ns(getattr(_e, '_timestamp_created', None) or getattr(_e, '_timestamp_updated', None))\n"
+        "                _dt = _fmt_s(_sa)\n"
         "                print(f'  #{_e._id} | {_e.status or \"idle\":<10} | {_dt} | {_e.name}')\n"
         "                if _res: print(f'    {_res}')\n"
         "                if _get_logs:\n"
@@ -1550,7 +1533,7 @@ def _task_run_code(tid: str) -> str:
         "                _code_str = _cur.call.codex.code if _cur.call and _cur.call.codex else None\n"
         "                _exec_name = f'taskexec_{TaskExecution.max_id() + 1}'\n"
         "                _te = TaskExecution(name=_exec_name, task=_t, status='running', result='')\n"
-        "                _te._timestamp_created = ic.time()\n"
+        "                if hasattr(TaskExecution, 'started_at'): _te.started_at = ic.time() // 1_000_000_000\n"
         "                if not _code_str:\n"
         "                    _te.status = 'failed'\n"
         "                    _te.result = 'No code to execute'\n"
@@ -1690,7 +1673,7 @@ def _task_start_code(tid: str) -> str:
         "                    _code_str = _cur.call.codex.code if _cur.call and _cur.call.codex else None\n"
         "                    _exec_name = f'taskexec_{TaskExecution.max_id() + 1}'\n"
         "                    _te = TaskExecution(name=_exec_name, task=_task, status='running', result='')\n"
-        "                    _te._timestamp_created = ic.time()\n"
+        "                    if hasattr(TaskExecution, 'started_at'): _te.started_at = ic.time() // 1_000_000_000\n"
         "                    if _code_str:\n"
         "                        _stdout = io.StringIO()\n"
         "                        _old_stdout = sys.stdout\n"
@@ -1736,7 +1719,7 @@ def _task_start_code(tid: str) -> str:
         "                    _code_str = _cur.call.codex.code if _cur.call and _cur.call.codex else None\n"
         "                    _exec_name = f'taskexec_{TaskExecution.max_id() + 1}'\n"
         "                    _te = TaskExecution(name=_exec_name, task=_task, status='running', result='')\n"
-        "                    _te._timestamp_created = ic.time()\n"
+        "                    if hasattr(TaskExecution, 'started_at'): _te.started_at = ic.time() // 1_000_000_000\n"
         "                    if not _code_str:\n"
         "                        _te.status = 'failed'\n"
         "                        _te.result = 'No code to execute'\n"
@@ -3209,7 +3192,7 @@ def _task_log_follow_query(tid: str) -> str:
     return (
         _TASK_RESOLVE
         + _TASK_UNAVAILABLE
-        + _FMT_NS
+        + _FMT_S
         + "if 'Task' in dir():\n"
         + _TASK_FIND.format(tid=esc_tid)
         + "    if not _t:\n"
@@ -3217,8 +3200,7 @@ def _task_log_follow_query(tid: str) -> str:
         "    else:\n"
         "        _execs = list(_t.executions)\n"
         "        for _e in _execs:\n"
-        "            _ts = getattr(_e, '_timestamp_created', None) or getattr(_e, '_timestamp_updated', None)\n"
-        "            _dt = _fmt_ns(_ts)\n"
+        "            _dt = _fmt_s(getattr(_e, 'started_at', 0) or 0)\n"
         "            _res = (_e.result or '').replace(chr(10), '\\\\n')[:200]\n"
         "            print(f'__FOLLOW__{_e._id}|{_e.status or \"idle\"}|{_dt}|{_e.name}|{_res}')\n"
         "        print(f'__FOLLOW_TASK__{_t.status}')\n"
