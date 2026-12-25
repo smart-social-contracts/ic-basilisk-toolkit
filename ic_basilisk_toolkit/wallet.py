@@ -46,6 +46,20 @@ logger = get_logger("ic_basilisk_toolkit.wallet")
 # Re-export from standalone module (no canister-side dependencies)
 from .tokens import WELL_KNOWN_TOKENS  # noqa: F401
 
+# Counts the default memos this module made, so that two transfers made at the
+# same ic.time() (the same round) get different memos. It starts at 0 again
+# after an upgrade, when the time has moved on.
+_memo_count = 0
+
+
+def _default_memo(created_at_time):
+    """created_at_time as 8 bytes, then a 4-byte count: 12 bytes, unique per
+    call in this canister."""
+    global _memo_count
+    count = _memo_count
+    _memo_count = (_memo_count + 1) % (1 << 32)
+    return int(created_at_time).to_bytes(8, "big") + count.to_bytes(4, "big")
+
 
 class LastKnown(int):
     """An amount the ledger could not be asked for, so the last one known.
@@ -495,7 +509,8 @@ class Wallet:
             amount: Amount in smallest units (e.g. satoshis for ckBTC)
             from_subaccount: Optional source subaccount bytes
             to_subaccount: Optional destination subaccount bytes
-            memo: Optional memo bytes (default: created_at_time as 8 bytes)
+            memo: Optional memo bytes (default: created_at_time as 8 bytes and
+                a 4-byte count, so two calls never share a memo)
             created_at_time: Optional time in nanoseconds (default: now). For
                 24 hours the ledger refuses a second transfer with the same
                 arguments, created_at_time and memo as a Duplicate (later as
@@ -552,7 +567,7 @@ class Wallet:
         if created_at_time is None:
             created_at_time = ic.time()
         if memo is None:
-            memo = int(created_at_time).to_bytes(8, "big")
+            memo = _default_memo(created_at_time)
         sent = {"created_at_time": created_at_time, "memo": bytes(memo).hex()}
 
         to_account = Account(
@@ -629,7 +644,8 @@ class Wallet:
             Generator yielding inter-canister call. Returns dict:
             ``{"new_txs": int, "balance": int, "aggregate_balance": int,
             "subaccounts": [...], "errors": [str]}``. A balance the ledger
-            did not give stays as it was and is reported in ``errors``;
+            did not give stays as it was and is reported in ``errors``, as is
+            an indexer sync that failed (the balance read is kept then);
             ``balance`` is then the last known one (None if none is known),
             and ``aggregate_balance`` leaves out balances that are not known.
         """
@@ -666,7 +682,7 @@ class Wallet:
                         max_results,
                         last_known=sub_entity.balance,
                     )
-                    if not sub_res["errors"]:
+                    if sub_res["balance_known"]:
                         sub_entity.balance = sub_res["balance"]
                     errors.extend(f"{sub_entity.label}: {e}" for e in sub_res["errors"])
                     total_new += sub_res["new_txs"]
@@ -718,6 +734,7 @@ class Wallet:
         none is known) and the reason in ``errors``."""
         token_name = token.name
         errors = []
+        balance_known = True
 
         # --- Query the ledger for the authoritative balance ---
         balance_result = yield ledger.icrc1_balance_of(
@@ -731,6 +748,7 @@ class Wallet:
             message = f"balance not read from the ledger, last known kept: {error}"
             logger.error(f"{token_name}: {message}")
             errors.append(message)
+            balance_known = False
             if subaccount is None:
                 balance = self._last_known_balance(
                     token, canister_principal, subaccount
@@ -747,17 +765,24 @@ class Wallet:
             pass  # No indexer — balance-only
         else:
             try:
-                new_count = yield from self._sync_indexer_txs(
+                new_count, sync_error = yield from self._sync_indexer_txs(
                     token,
                     canister_principal,
                     subaccount,
                     max_results,
                 )
+                if sync_error:
+                    errors.append(f"indexer sync failed: {sync_error}")
             except Exception as e:
                 logger.error(f"Indexer sync failed for {token_name}: {e}")
                 errors.append(f"indexer sync failed: {e}")
 
-        return {"new_txs": new_count, "balance": balance, "errors": errors}
+        return {
+            "new_txs": new_count,
+            "balance": balance,
+            "balance_known": balance_known,
+            "errors": errors,
+        }
 
     def _sync_indexer_txs(
         self,
@@ -765,8 +790,10 @@ class Wallet:
         canister_principal,
         subaccount,
         max_results,
-    ) -> Async[int]:
-        """Fetch transactions from the indexer for a single account. Returns new tx count."""
+    ) -> Async[tuple]:
+        """Fetch transactions from the indexer for a single account. Returns
+        ``(new tx count, None)``, or ``(0, reason)`` when the indexer gave no
+        transactions."""
         indexer = ICRCIndexer(Principal.from_str(token.indexer))
         request = GetAccountTransactionsRequest(
             account=Account(
@@ -781,17 +808,21 @@ class Wallet:
         raw = self._extract_ok_value(result)
 
         data = None
+        error = None
         if isinstance(raw, dict) and "_call_error" in raw:
-            logger.error(f"Indexer call failed for {token.name}: {raw['_call_error']}")
+            error = f"call rejected: {raw['_call_error']}"
         elif isinstance(raw, dict) and "Ok" in raw:
             data = raw["Ok"]
+        elif isinstance(raw, dict) and "Err" in raw:
+            error = f"the indexer answered Err: {raw['Err']}"
         elif isinstance(raw, dict) and "transactions" in raw:
             data = raw
         else:
-            logger.warning(f"Unexpected indexer response for {token.name}: {type(raw)}")
+            error = f"unexpected answer: {type(raw).__name__}"
 
         if data is None:
-            return 0
+            logger.error(f"Indexer sync failed for {token.name}: {error}")
+            return 0, error
 
         transactions = data.get("transactions", [])
 
@@ -833,7 +864,7 @@ class Wallet:
             )
             new_count += 1
 
-        return new_count
+        return new_count, None
 
     def _read_indexer_tx(self, tx):
         """(kind, from, to, amount, fee, timestamp) of an indexer record;

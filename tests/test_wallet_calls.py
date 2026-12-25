@@ -179,9 +179,20 @@ def test_transfer_sends_created_at_time_and_a_memo(wallet):
     result = drive(wallet.transfer("ckBTC", OTHER, 1000), CallResult(Ok={"Ok": 1}))
     sent = FakeLedger.sent[-1]
     assert sent["created_at_time"] == NOW
-    assert sent["memo"] == NOW.to_bytes(8, "big")
+    assert sent["memo"][:8] == NOW.to_bytes(8, "big") and len(sent["memo"]) == 12
     assert result["created_at_time"] == NOW
-    assert result["memo"] == NOW.to_bytes(8, "big").hex()
+    assert result["memo"] == sent["memo"].hex()
+
+
+def test_two_transfers_at_the_same_time_get_different_memos(wallet):
+    """Two payments meant twice, in one round (one ic.time()), are not one."""
+    first = drive(wallet.transfer("ckBTC", OTHER, 1000), CallResult(Ok={"Ok": 1}))
+    second = drive(wallet.transfer("ckBTC", OTHER, 1000), CallResult(Ok={"Ok": 2}))
+    assert first["created_at_time"] == second["created_at_time"] == NOW
+    assert first["memo"] != second["memo"]
+    a, b = FakeLedger.sent
+    assert a["memo"] != b["memo"]
+    assert transfers() == [("1", 1000), ("2", 1000)]
 
 
 def test_transfer_sent_again_with_the_same_time_and_memo(wallet):
@@ -298,6 +309,25 @@ def test_refresh_keeps_a_subaccounts_balance_when_its_call_fails(wallet):
     assert sub.balance == 40
     assert summary["subaccounts"][0]["balance"] == 40
     assert any(e.startswith("inv:") for e in summary["errors"])
+
+
+def test_refresh_keeps_a_balance_read_when_only_the_indexer_fails(wallet):
+    sub = WalletSubaccount(
+        token=Token["ckBTC"], subaccount_hex="00" * 32, label="inv", balance=40
+    )
+    summary = drive(
+        wallet.refresh("ckBTC"),
+        CallResult(Ok=700),
+        CallResult(Err="SysTransient: indexer"),
+        CallResult(Ok=55),
+        CallResult(Ok={"Err": "no such account"}),
+    )
+    assert cached() == [700] and summary["balance"] == 700
+    assert sub.balance == 55
+    assert summary["subaccounts"][0]["balance"] == 55
+    assert len(summary["errors"]) == 2
+    assert all("indexer sync failed" in e for e in summary["errors"])
+    assert summary["errors"][1].startswith("inv:")
 
 
 def test_refresh_ok(wallet):
