@@ -29,6 +29,11 @@ jobs:
     needs: verify
     if: ${{ github.event_name == 'release' }}
     runs-on: ubuntu-latest
+    # The upload waits for the approval the `pypi` environment asks for, and runs
+    # only for the release tags it allows (Settings, Environments, pypi).
+    environment:
+      name: pypi
+      url: https://pypi.org/p/ic-basilisk-toolkit
     permissions:
       contents: read
       id-token: write
@@ -42,7 +47,8 @@ jobs:
             --pattern '*.whl' --pattern 'ic_basilisk_toolkit-*.tar.gz'
           ls -l dist
 
-      # Trusted Publishing (OIDC): pypi.org trusts release-verify.yml, no token.
+      # Trusted Publishing (OIDC): pypi.org trusts release-verify.yml in the
+      # `pypi` environment, no token.
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
         with:
