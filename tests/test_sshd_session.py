@@ -205,6 +205,8 @@ def test_code_option_takes_text_that_looks_like_an_option(monkeypatch):
 # Calls that act on this machine, by name.
 _EFFECTS = {
     "open",
+    "os.open",
+    "os.fdopen",
     "os.system",
     "os.popen",
     "os.makedirs",
@@ -229,7 +231,7 @@ _EFFECT_PREFIXES = ("subprocess.", "shutil.", "os.exec", "os.spawn")
 # canister, network and identity from the command line, or run after a
 # _local() check of their own.
 _ALLOWED = {
-    "_local_open": {"open"},
+    "_local_open": {"open", "os.open", "os.fdopen"},
     "_local_makedirs": {"os.makedirs"},
     "_local_system": {"os.system"},
     "_local_run": {"subprocess.run"},

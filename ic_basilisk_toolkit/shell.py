@@ -361,9 +361,13 @@ def _local(what: str) -> None:
         )
 
 
-def _local_open(path: str, mode: str = "r", what: str = ""):
-    """open() for a local path a session named."""
+def _local_open(path: str, mode: str = "r", what: str = "", private: bool = False):
+    """open() for a local path a session named. ``private``: a file written is
+    made with mode 0600, and a symbolic link in its place is refused."""
     _local(what or f"opening the local file {path}")
+    if private and "w" in mode:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        return os.fdopen(os.open(path, flags, 0o600), mode)
     return open(path, mode)
 
 
@@ -5023,10 +5027,10 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
     READY = "---READY---"
     _local("watch mode (it reads and writes local files)")
 
-    # Initialize
-    with _local_open(inbox, "w") as f:
+    # Initialize (files of mode 0600; a symbolic link is not followed)
+    with _local_open(inbox, "w", private=True) as f:
         f.write("")
-    with _local_open(outbox, "w") as f:
+    with _local_open(outbox, "w", private=True) as f:
         f.write(f"{READY}\n")
 
     net_label = network or "local"
@@ -5054,7 +5058,7 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
             if not code:
                 continue
             if code in (":q", "exit", "quit"):
-                with _local_open(outbox, "w") as f:
+                with _local_open(outbox, "w", private=True) as f:
                     f.write(f"Session ended.\n{READY}\n")
                 break
 
@@ -5082,7 +5086,7 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
             ):
                 result = _format_exec_error(result)
 
-            with _local_open(outbox, "w") as f:
+            with _local_open(outbox, "w", private=True) as f:
                 if result and result.strip():
                     f.write(result.rstrip() + "\n")
                 f.write(f"{READY}\n")
@@ -5090,7 +5094,7 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
         except KeyboardInterrupt:
             break
         except Exception as e:
-            with _local_open(outbox, "w") as f:
+            with _local_open(outbox, "w", private=True) as f:
                 f.write(f"[basilisk shell error] {e}\n{READY}\n")
 
 
@@ -5129,8 +5133,8 @@ def main():
     )
     parser.add_argument(
         "--outbox",
-        default="/tmp/basilisk_shell_out",
-        help="Output file for watch mode (default: /tmp/basilisk_shell_out)",
+        default=None,
+        help="Output file for watch mode (default: the inbox's path + .out)",
     )
     parser.add_argument(
         "--login",
@@ -5157,7 +5161,8 @@ def main():
     _NO_LOCAL = bool(args.no_local)
 
     if args.watch:
-        run_watch(args.canister, args.network, args.watch, args.outbox)
+        outbox = args.outbox or f"{args.watch}.out"
+        run_watch(args.canister, args.network, args.watch, outbox)
     elif args.code:
         run_oneshot(args.code, args.canister, args.network)
     elif args.file:
