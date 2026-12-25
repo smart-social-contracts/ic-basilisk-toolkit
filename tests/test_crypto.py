@@ -17,11 +17,11 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from ic_basilisk_toolkit.shell import (
+    _CRYPTO_INIT_REMOVED,
     _CRYPTO_NOT_ENCRYPTED,
     _CRYPTO_USAGE,
     _GROUP_USAGE,
     _crypto_envelopes_code,
-    _crypto_init_code,
     _crypto_revoke_group_code,
     _crypto_revoke_principal_code,
     _crypto_scopes_code,
@@ -393,12 +393,6 @@ class TestCryptoCodeGeneration:
         assert "CryptoGroupMember" in code
         compile(code, "<test>", "exec")
 
-    def test_init_code_valid(self):
-        code = _crypto_init_code("project:alpha")
-        assert "'project:alpha'" in code
-        assert "urandom" in code
-        compile(code, "<test>", "exec")
-
     def test_share_principal_code_valid(self):
         code = _crypto_share_principal_code("project:alpha", "bob-principal")
         assert "'project:alpha'" in code
@@ -462,6 +456,37 @@ class TestCryptoEncryptIsRefused:
         ):
             assert gone not in _CRYPTO_USAGE
         assert "%vetkey encrypt" in _CRYPTO_USAGE
+
+
+@_skip_no_crypto
+class TestCryptoInitIsRefused:
+    """%crypto init and CryptoService.init_scope stored the scope's key as
+    plain hex in an envelope. They refuse, store nothing and reach no canister.
+    """
+
+    @pytest.mark.parametrize("args", ["init", "init --scope default", "init x y"])
+    def test_shell_init_refused_without_a_canister_call(self, args, monkeypatch):
+        import ic_basilisk_toolkit.shell as shell
+
+        def no_call(*a, **kw):
+            raise AssertionError("a refused %crypto command called the canister")
+
+        monkeypatch.setattr(shell, "canister_exec", no_call)
+        assert _handle_crypto(args, "dummy", "dummy") == _CRYPTO_INIT_REMOVED
+
+    def test_init_scope_raises_and_stores_nothing(self):
+        from ic_basilisk_toolkit.crypto import CryptoService, KeyEnvelope
+
+        before = KeyEnvelope.count()
+        with pytest.raises(NotImplementedError):
+            CryptoService(None).init_scope("_refused_scope", "p1")
+        assert KeyEnvelope.count() == before
+
+    def test_the_help_offers_no_init(self):
+        assert "%crypto init" not in _CRYPTO_USAGE
+        from ic_basilisk_toolkit.shell import _HELP_TOPICS
+
+        assert "%crypto init" not in _HELP_TOPICS["crypto"]
 
 
 class TestHandleGroupDispatch:
@@ -579,7 +604,6 @@ class TestUsageMessages:
             "share",
             "revoke",
             "envelopes",
-            "init",
         ]:
             assert subcmd in _CRYPTO_USAGE, f"Missing subcommand: {subcmd}"
 
@@ -654,6 +678,18 @@ def _cleanup_envelopes(prefix=_TEST_PREFIX):
         "        _e.delete()\n"
         "print('cleanup_envelopes_done')\n"
     )
+
+
+def _own_envelope(scope):
+    """The caller's envelope for a scope, as a client that wrapped the scope's
+    key stores it (with grant_access); the wrapped key is a stand-in."""
+    result = exec_on_canister(
+        _CRYPTO_RESOLVE + "from ic_basilisk_toolkit.crypto import encode_envelope\n"
+        f"KeyEnvelope(scope={scope!r}, principal=ic.caller().to_str(), "
+        "wrapped_dek=encode_envelope('ab' * 60))\n"
+        "print('own_envelope_done')\n"
+    )
+    assert "own_envelope_done" in result, result
 
 
 def _cleanup_all(prefix=_TEST_PREFIX):
@@ -854,29 +890,15 @@ class TestCryptoScopes:
 
 
 class TestCryptoInit:
-    """Test %crypto init on live canister."""
+    """%crypto init refuses on a live canister and stores no envelope."""
 
     @pytest.mark.usefixtures("_resolve_crypto")
-    def test_init_creates_dek(self, canister, network):
+    def test_init_is_refused(self, canister, network):
         scope = f"{_TEST_PREFIX}init_scope"
         try:
-            result = magic_on_canister(f"%crypto init --scope {scope}")
-            assert "Created DEK" in result
-            assert scope in result
-
-            # Verify it appears in scopes
-            scopes_result = magic_on_canister("%crypto scopes")
-            assert scope in scopes_result
-        finally:
-            _cleanup_envelopes()
-
-    @pytest.mark.usefixtures("_resolve_crypto")
-    def test_init_duplicate_scope(self, canister, network):
-        scope = f"{_TEST_PREFIX}init_dup"
-        try:
-            magic_on_canister(f"%crypto init --scope {scope}")
-            result = magic_on_canister(f"%crypto init --scope {scope}")
-            assert "already initialized" in result
+            result = _own_envelope(scope)
+            assert result == _CRYPTO_INIT_REMOVED
+            assert "No envelopes" in magic_on_canister(f"%crypto envelopes {scope}")
         finally:
             _cleanup_envelopes()
 
@@ -890,10 +912,10 @@ class TestCryptoEnvelopes:
         assert "No envelopes" in result
 
     @pytest.mark.usefixtures("_resolve_crypto")
-    def test_envelopes_after_init(self, canister, network):
+    def test_envelopes_after_own_envelope(self, canister, network):
         scope = f"{_TEST_PREFIX}env_init"
         try:
-            magic_on_canister(f"%crypto init --scope {scope}")
+            _own_envelope(scope)
             result = magic_on_canister(f"%crypto envelopes {scope}")
             assert "Authorized principals: 1" in result
             assert "(self)" in result
@@ -909,7 +931,7 @@ class TestCryptoShareRevoke:
         scope = f"{_TEST_PREFIX}share_p"
         target = "share-test-principal-xyz"
         try:
-            magic_on_canister(f"%crypto init --scope {scope}")
+            _own_envelope(scope)
             result = magic_on_canister(f"%crypto share {scope} --with {target}")
             assert "Shared" in result
 
@@ -925,7 +947,7 @@ class TestCryptoShareRevoke:
         scope = f"{_TEST_PREFIX}share_dup"
         target = "dup-test-principal-xyz"
         try:
-            magic_on_canister(f"%crypto init --scope {scope}")
+            _own_envelope(scope)
             magic_on_canister(f"%crypto share {scope} --with {target}")
             result = magic_on_canister(f"%crypto share {scope} --with {target}")
             assert "already has access" in result
@@ -937,7 +959,7 @@ class TestCryptoShareRevoke:
         scope = f"{_TEST_PREFIX}revoke_p"
         target = "revoke-test-principal-xyz"
         try:
-            magic_on_canister(f"%crypto init --scope {scope}")
+            _own_envelope(scope)
             magic_on_canister(f"%crypto share {scope} --with {target}")
 
             result = magic_on_canister(f"%crypto revoke {scope} --from {target}")
@@ -953,7 +975,7 @@ class TestCryptoShareRevoke:
     def test_revoke_nonexistent_principal(self, canister, network):
         scope = f"{_TEST_PREFIX}revoke_no"
         try:
-            magic_on_canister(f"%crypto init --scope {scope}")
+            _own_envelope(scope)
             result = magic_on_canister(f"%crypto revoke {scope} --from nobody-xyz")
             assert "no envelope" in result
         finally:
@@ -976,7 +998,7 @@ class TestCryptoShareGroup:
             magic_on_canister(f"%group add {group} {p2}")
 
             # Init scope and share with group
-            magic_on_canister(f"%crypto init --scope {scope}")
+            _own_envelope(scope)
             result = magic_on_canister(f"%crypto share {scope} --with-group {group}")
             assert "2 new" in result
 
@@ -991,7 +1013,7 @@ class TestCryptoShareGroup:
     def test_share_with_nonexistent_group(self, canister, network):
         scope = f"{_TEST_PREFIX}share_nogrp"
         try:
-            magic_on_canister(f"%crypto init --scope {scope}")
+            _own_envelope(scope)
             result = magic_on_canister(
                 f"%crypto share {scope} --with-group {_TEST_PREFIX}nogroup_xyz"
             )
@@ -1010,7 +1032,7 @@ class TestCryptoShareGroup:
             magic_on_canister(f"%group add {group} {p1}")
             magic_on_canister(f"%group add {group} {p2}")
 
-            magic_on_canister(f"%crypto init --scope {scope}")
+            _own_envelope(scope)
             magic_on_canister(f"%crypto share {scope} --with-group {group}")
 
             result = magic_on_canister(f"%crypto revoke {scope} --from-group {group}")
@@ -1140,10 +1162,10 @@ class TestCryptoGroupRemoveRevokesEnvelopes:
         group = f"{_TEST_PREFIX}grp_rm_env"
         principal = "remove-revoke-test-principal"
         try:
-            # Create group, add member, init scope, share with group
+            # Create group, add member, own envelope, share with group
             magic_on_canister(f"%group create {group}")
             magic_on_canister(f"%group add {group} {principal}")
-            magic_on_canister(f"%crypto init --scope {scope}")
+            _own_envelope(scope)
             magic_on_canister(f"%crypto share {scope} --with-group {group}")
 
             # Verify envelope exists
@@ -1200,9 +1222,8 @@ class TestCryptoE2ELifecycle:
             assert p1 in members
             assert p2 in members
 
-            # 4. Init encryption scope
-            r = magic_on_canister(f"%crypto init --scope {scope}")
-            assert "Created DEK" in r
+            # 4. The caller's envelope, as a client stores it
+            _own_envelope(scope)
 
             # 5. Share scope with group
             r = magic_on_canister(f"%crypto share {scope} --with-group {group}")

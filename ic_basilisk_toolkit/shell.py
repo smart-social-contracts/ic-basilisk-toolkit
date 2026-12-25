@@ -4043,7 +4043,6 @@ _CRYPTO_USAGE = (
     "  %crypto revoke <scope> --from-group <group>      Delete group members' envelopes\n"
     "\n"
     "  %crypto envelopes <scope>                        List who has access to a scope\n"
-    "  %crypto init [--scope <s>]                       Create a new DEK for a scope\n"
     "\n"
     "  To encrypt or decrypt a file or text, use %vetkey encrypt / %vetkey decrypt."
 )
@@ -4117,29 +4116,6 @@ def _crypto_envelopes_code(scope: str) -> str:
         "        _groups = _group_map.get(_p, [])\n"
         "        _g = f' (groups: {\", \".join(_groups)})' if _groups else ''\n"
         "        print(f'  {_p}{_self}{_g}')\n"
-    )
-
-
-def _crypto_init_code(scope: str) -> str:
-    """Generate on-canister code for %crypto init --scope <s>."""
-    esc = scope.replace("'", "\\'")
-    return (
-        "import os as _os\n"
-        "from ic_basilisk_toolkit.crypto import KeyEnvelope, encode_envelope\n"
-        f"_scope = '{esc}'\n"
-        "_caller = ic.caller().to_str()\n"
-        "_existing = None\n"
-        "for _e in KeyEnvelope.instances():\n"
-        "    if str(_e.scope) == _scope and str(_e.principal) == _caller:\n"
-        "        _existing = _e\n"
-        "        break\n"
-        "if _existing:\n"
-        "    print(f'Scope {_scope} already initialized for you.')\n"
-        "else:\n"
-        "    _dek = _os.urandom(32)\n"
-        "    KeyEnvelope(scope=_scope, principal=_caller, wrapped_dek=encode_envelope(_dek.hex()))\n"
-        "    print(f'Created DEK for scope {_scope}.')\n"
-        "    print(f'Wrapped for: {_caller} (self)')\n"
     )
 
 
@@ -4247,6 +4223,16 @@ _CRYPTO_NOT_ENCRYPTED = (
 )
 
 
+# %crypto init stored the scope's key, hex-encoded, in the caller's envelope
+# (env:v=2:k=<key hex>): an envelope that wrapped nothing. It now refuses,
+# before any canister call, as CryptoService.init_scope does.
+_CRYPTO_INIT_REMOVED = (
+    "%crypto init is removed: it stored the scope's key as plain hex, not "
+    "wrapped. Envelopes hold only keys a client wrapped; to encrypt or decrypt, "
+    "use %vetkey encrypt and %vetkey decrypt."
+)
+
+
 def _handle_crypto(args: str, canister: str, network: str) -> str:
     """Dispatch %crypto subcommands."""
     parts = args.strip().split()
@@ -4269,12 +4255,7 @@ def _handle_crypto(args: str, canister: str, network: str) -> str:
         return canister_exec(_crypto_envelopes_code(parts[1]), canister, network)
 
     if subcmd == "init":
-        scope = "default"
-        if "--scope" in parts:
-            idx = parts.index("--scope")
-            if idx + 1 < len(parts):
-                scope = parts[idx + 1]
-        return canister_exec(_crypto_init_code(scope), canister, network)
+        return _CRYPTO_INIT_REMOVED
 
     if subcmd in ("encrypt", "decrypt", "encrypt-text", "decrypt-text"):
         return _CRYPTO_NOT_ENCRYPTED
@@ -4740,7 +4721,6 @@ CRYPTO (Keys and Access)
   %crypto share <target>      Share encrypted file
   %crypto revoke <target>     Revoke shared access
   %crypto envelopes           List key envelopes
-  %crypto init                Initialize encryption
   To encrypt or decrypt, use %vetkey encrypt / %vetkey decrypt.""",
     "repl": """\
 REPL COMMANDS

@@ -58,8 +58,7 @@ w.list_transfers("ckBTC", limit=20)
 ```
 ```python
 cs = CryptoService(vetkey_service)
-yield from cs.init_scope("my-scope")
-cs.grant_access("my-scope", target_principal)
+cs.grant_access("my-scope", target_principal, wrapped_dek_hex)  # wrapped client-side
 cs.create_group("team")
 cs.add_member("team", principal)
 cs.grant_group_access("my-scope", "team")

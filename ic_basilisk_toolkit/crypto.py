@@ -36,14 +36,11 @@ Usage (canister-side)::
     vks = VetKeyService()
     crypto = CryptoService(vks)
 
-    # Create a DEK for a scope and wrap it for the caller
-    dek = yield crypto.init_scope("user:alice:private")
+    # Store an envelope with the scope's key, wrapped client-side for bob
+    crypto.grant_access("user:alice:private", bob_principal, wrapped_dek_hex)
 
-    # Share with another principal
-    yield crypto.grant_access("user:alice:private", bob_principal)
-
-    # Share with a group
-    yield crypto.grant_group_access("user:alice:private", "admins")
+    # Envelopes for every member of a group, wrapped client-side for each
+    crypto.grant_group_access("user:alice:private", "admins", wrapped_deks)
 """
 
 from ic_python_db import Entity, String, TimestampedMixin
@@ -56,6 +53,12 @@ except ImportError:
     get_logger = logging.getLogger
 
 logger = get_logger("ic_basilisk_toolkit.crypto")
+
+INIT_SCOPE_REMOVED = (
+    "CryptoService.init_scope and %crypto init are removed: they stored the "
+    "scope's key as plain hex, not wrapped. Store envelopes with keys a client "
+    "wrapped, with grant_access(scope, principal, wrapped_dek_hex) or grant_many."
+)
 
 # ---------------------------------------------------------------------------
 # Entities
@@ -241,8 +244,7 @@ class CryptoService:
     All async methods are generators that must be driven with ``yield``::
 
         crypto = CryptoService(vetkey_service)
-        yield crypto.init_scope("my-scope")
-        yield crypto.grant_access("my-scope", target_principal)
+        crypto.grant_access("my-scope", target_principal, wrapped_dek_hex)
 
     Args:
         vetkey_service: A configured ``VetKeyService`` instance.
@@ -257,67 +259,15 @@ class CryptoService:
 
     def init_scope(self, scope, creator_principal=None):
         """
-        Create a new DEK for a scope and wrap it for the creator.
+        Removed: it stored the scope's key as plain hex in the creator's
+        envelope, not wrapped for anyone. Raises ``NotImplementedError``
+        and stores nothing.
 
-        Generates a 32-byte random DEK, fetches the creator's vetKey
-        public key, encrypts the DEK with it, and stores a
-        ``KeyEnvelope``.
-
-        Must be called with ``yield``.
-
-        Args:
-            scope: Scope identifier string.
-            creator_principal: Principal to create the envelope for.
-                Defaults to ``ic.caller()``.
-
-        Returns:
-            The raw DEK bytes (for immediate use by the caller).
+        Envelopes hold only keys a client wrapped: store them with
+        ``grant_access(scope, principal, wrapped_dek_hex)`` or
+        ``grant_many(scope, {principal: wrapped_dek_hex})``.
         """
-        return self._init_scope(scope, creator_principal)
-
-    def _init_scope(self, scope, creator_principal=None):
-        from basilisk import ic
-
-        if creator_principal is None:
-            creator_principal = ic.caller().to_str()
-
-        # Check if scope already has envelopes
-        existing = self._find_envelope(scope, creator_principal)
-        if existing:
-            logger.info(f"Scope {scope!r} already initialized for {creator_principal}")
-            return None
-
-        # Generate random DEK
-        import os as _os
-
-        dek = _os.urandom(32)
-        dek_hex = dek.hex()
-
-        # Get creator's public key and wrap DEK
-        pub_key = yield self._vks.public_key(scope=creator_principal.encode("utf-8"))
-        # NOTE: The actual wrapping (asymmetric encryption of DEK with
-        # the public key) must be done client-side because the canister
-        # should not see the plaintext DEK in production.  For the toolkit
-        # layer we store the DEK wrapped in a format the client
-        # understands.  The client is responsible for the actual
-        # AES-GCM wrap/unwrap using the derived symmetric key.
-        #
-        # On-canister, we store a placeholder that the client will
-        # replace with the properly wrapped value on first access.
-        logger.info(
-            f"init_scope: scope={scope!r} principal={creator_principal} "
-            f"pubkey_len={len(pub_key)}"
-        )
-
-        envelope = KeyEnvelope(
-            scope=scope,
-            principal=creator_principal,
-            wrapped_dek=encode_envelope(dek_hex),
-        )
-        logger.info(
-            f"Created envelope for scope={scope!r} principal={creator_principal}"
-        )
-        return dek
+        raise NotImplementedError(INIT_SCOPE_REMOVED)
 
     # ------------------------------------------------------------------
     # Access management
