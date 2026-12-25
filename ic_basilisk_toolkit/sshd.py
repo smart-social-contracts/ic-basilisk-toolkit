@@ -31,8 +31,8 @@ LISTEN_ADDRESS = "127.0.0.1"
 
 class BasiliskSSHServer(asyncssh.SSHServer):
     """Public-key authentication only, against the authorized keys file sshd
-    was started with (asyncssh checks the key); no password, no keyboard-
-    interactive login."""
+    was started with (asyncssh checks the key); no password, keyboard-
+    interactive, host-based or GSSAPI login."""
 
     def connection_made(self, conn):
         self._conn = conn
@@ -51,6 +51,9 @@ class BasiliskSSHServer(asyncssh.SSHServer):
 
     def public_key_auth_supported(self):
         return True
+
+    def host_based_auth_supported(self):
+        return False
 
     # No forwarding of any kind: a session reaches the shell and SFTP only.
     def connection_requested(self, dest_host, dest_port, orig_host, orig_port):
@@ -257,6 +260,11 @@ async def start_server(
         allow_scp=False,
         agent_forwarding=False,
         x11_forwarding=False,
+        # No GSSAPI (Kerberos) key exchange or login: asyncssh offers both by
+        # default when the machine has a keytab.
+        gss_host=None,
+        gss_kex=False,
+        gss_auth=False,
     )
     port = server.get_port()
 

@@ -447,6 +447,39 @@ def test_sshd_refuses_no_key_a_password_and_another_key(sshd_env):
     _run_with_sshd(sshd_env, body)
 
 
+def test_sshd_offers_no_gssapi(sshd_env, monkeypatch):
+    """Without gss_host=None asyncssh offers GSSAPI key exchange and login
+    whenever the machine has a Kerberos keytab."""
+    from ic_basilisk_toolkit import sshd
+
+    asyncssh = sshd_env["asyncssh"]
+    seen = {}
+    real_create = asyncssh.create_server
+
+    async def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return await real_create(*args, **kwargs)
+
+    monkeypatch.setattr(asyncssh, "create_server", spy)
+    conns = []
+    real_made = sshd.BasiliskSSHServer.connection_made
+
+    def made(self, conn):
+        conns.append(conn)
+        real_made(self, conn)
+
+    monkeypatch.setattr(sshd.BasiliskSSHServer, "connection_made", made)
+
+    async def body(server, port):
+        async with _connect(sshd_env, port, client_keys=[sshd_env["user_key"]]):
+            pass
+
+    _run_with_sshd(sshd_env, body)
+    assert seen["gss_host"] is None
+    assert seen["gss_kex"] is False and seen["gss_auth"] is False
+    assert conns and all(conn._gss is None for conn in conns)
+
+
 def test_sshd_session_refuses_local_effects(sshd_env):
     asyncssh = sshd_env["asyncssh"]
     work = sshd_env["work"]
