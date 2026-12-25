@@ -217,6 +217,7 @@ _EFFECTS = {
     "os.replace",
     "os.rmdir",
     "os.chmod",
+    "os.fchmod",
     "os.symlink",
     "os.link",
     "os.path.exists",
@@ -231,7 +232,7 @@ _EFFECT_PREFIXES = ("subprocess.", "shutil.", "os.exec", "os.spawn")
 # canister, network and identity from the command line, or run after a
 # _local() check of their own.
 _ALLOWED = {
-    "_local_open": {"open", "os.open", "os.fdopen"},
+    "_local_open": {"open", "os.open", "os.fdopen", "os.fchmod"},
     "_local_makedirs": {"os.makedirs"},
     "_local_system": {"os.system"},
     "_local_run": {"subprocess.run"},

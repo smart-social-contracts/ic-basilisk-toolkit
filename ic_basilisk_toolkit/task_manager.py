@@ -33,17 +33,32 @@ from .status import TaskExecutionStatus, TaskStatus
 logger = get_logger("ic_basilisk_toolkit.task_manager")
 
 
-# Ids of the tasks that have a timer set in this canister since it started.
-# Timers and this set both go at an upgrade, so a task that is RUNNING but
-# not in it lost its timer and is armed again; one in it is never armed twice.
-_armed: set = set()
+# The tasks with a timer in this canister: task id -> the time (s) the timer
+# is due, or _RUNNING once its step has started. Timers and this dict both go
+# at an upgrade. run() arms a RUNNING task again only when it is not here, or
+# when its timer is more than _ARM_MARGIN s overdue: a step that trapped
+# before its first await rolled back to that due time, and its one-shot timer
+# is used up. A step that traps after its first await stays stopped until the
+# next upgrade: it may already have acted outside the canister, and running
+# it again by itself could do that twice.
+_armed: dict = {}
+_RUNNING = "running"
+_ARM_MARGIN = 60
 
 
 def _arm(task: Task, step: TaskStep, delay: int) -> None:
     """Set the one timer that runs ``step`` of ``task`` after ``delay`` s."""
     callback_function = _create_timer_callback(step, task)
     step.timer_id = ic.set_timer(Duration(delay), callback_function)
-    _armed.add(str(task._id))
+    _armed[str(task._id)] = get_now() + int(delay or 0)
+
+
+def _has_live_timer(task: Task, now: int) -> bool:
+    """True while the task's timer is set and not overdue, or its step runs."""
+    due = _armed.get(str(task._id))
+    if due is None:
+        return False
+    return due == _RUNNING or now <= due + _ARM_MARGIN
 
 
 def get_now() -> int:
@@ -101,17 +116,23 @@ def _check_and_schedule_next_step(task: Task) -> void:
         else:
             logger.info(f"Task {task.name} completed all steps")
             task.status = TaskStatus.COMPLETED
-            _armed.discard(str(task._id))
+            _armed.pop(str(task._id), None)
 
             now = get_now()
 
             # A recurring task gets one timer for its next run: from the first
-            # enabled schedule that repeats, however many there are.
+            # enabled schedule that repeats, however many there are. With
+            # repeating schedules all disabled, it waits as PENDING, and run()
+            # takes it up again when one is enabled.
             for schedule in task.schedules:
                 if not (schedule.repeat_every and schedule.repeat_every > 0):
                     continue
                 if schedule.disabled:
                     logger.info(f"Skipping disabled schedule for task {task.name}")
+                    task.status = TaskStatus.PENDING
+                    task.step_to_execute = 0
+                    for step in task.steps:
+                        step.status = TaskStatus.PENDING
                     continue
                 in_seconds = schedule.repeat_every
                 logger.info(
@@ -156,6 +177,8 @@ def _create_timer_callback(step: TaskStep, task: Task) -> Callable:
             # Relationships resolve via persisted reverse indexes (ic-python-db >= 0.9).
             _task = Task.load(task_id)
             _step = list(_task.steps)[[str(s._id) for s in _task.steps].index(step_id)]
+            # The step has started: run() does not arm it again (see _armed).
+            _armed[task_id] = _RUNNING
             logger.info(
                 f"Executing {'async' if is_async else 'sync'} timer callback "
                 f"for task {_task.name}"
@@ -191,10 +214,11 @@ def _create_timer_callback(step: TaskStep, task: Task) -> Callable:
 
                 _step.status = TaskStatus.FAILED
                 _task.status = TaskStatus.FAILED
-                _armed.discard(task_id)
+                _armed.pop(task_id, None)
         except Exception as e:
             logger.error(f"Timer callback setup error: {e}")
             logger.error(traceback.format_exc())
+            _armed.pop(task_id, None)
 
     return timer_callback
 
@@ -231,8 +255,9 @@ class TaskManager:
 
         for task in all_tasks:
             logger.info(f"Checking task {task.name}: {task.status}")
-            if task.status == TaskStatus.RUNNING and str(task._id) in _armed:
-                # Its timer is set: arming it again would run it twice.
+            if task.status == TaskStatus.RUNNING and _has_live_timer(task, now):
+                # Its timer is set, or its step runs: arming it again would
+                # run it twice.
                 continue
             if task.status == TaskStatus.RUNNING:
                 # After a canister upgrade, IC timers are lost but task status

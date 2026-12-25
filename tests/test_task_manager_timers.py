@@ -1,10 +1,12 @@
 """TaskManager arms each task once, under CPython with a stand-in ic.
 
-- run() leaves a task alone whose timer is set; it arms again only a task
-  that is RUNNING with no timer in this canister (lost at an upgrade).
+- run() leaves a task alone whose timer is set or whose step runs; it arms
+  again a task that is RUNNING with no timer in this canister (lost at an
+  upgrade) or whose timer is long overdue (its step trapped and rolled back).
 - A task due on several schedules gets one timer.
 - A recurring task gets one timer for its next run, however many schedules
-  repeat, and none from a disabled schedule.
+  repeat, and none from a disabled schedule; with its repeating schedules
+  disabled it waits as PENDING and resumes when one is enabled.
 """
 
 import pytest
@@ -39,7 +41,7 @@ def setup(monkeypatch):
     db.clear()
     fake = FakeIc()
     monkeypatch.setattr(tm, "ic", fake)
-    monkeypatch.setattr(tm, "_armed", set())
+    monkeypatch.setattr(tm, "_armed", {})
     yield fake
     db.clear()
 
@@ -54,11 +56,11 @@ def _task(name, schedules, steps=1):
 
 
 def test_run_twice_arms_a_task_once(setup):
-    task = _task("once", [{"run_at": 0, "repeat_every": 60, "last_run_at": 0}])
+    task = _task("once", [{"run_at": 0, "repeat_every": 20, "last_run_at": 0}])
     tm.TaskManager().run()
     assert len(setup.timers) == 1 and task.status == TaskStatus.RUNNING
-    # Its step still runs when run() comes again, after the interval.
-    setup.now_s += 61
+    # run() comes again after the interval, while the timer is still set.
+    setup.now_s += 30
     tm.TaskManager().run()
     assert len(setup.timers) == 1
     assert task.status == TaskStatus.RUNNING
@@ -104,12 +106,79 @@ def test_a_recurring_task_gets_one_timer_for_its_next_run(setup):
     assert task.status == TaskStatus.RUNNING and task.step_to_execute == 1
 
 
-def test_only_disabled_repeats_completes_the_task(setup):
+def test_only_disabled_repeats_leave_the_task_pending(setup):
     task = _task("off", [{"repeat_every": 10, "disabled": True}])
-    tm._armed.add(str(task._id))
+    tm._armed[str(task._id)] = tm._RUNNING
     task.status = TaskStatus.RUNNING
     task.step_to_execute = 1
     tm._check_and_schedule_next_step(task)
     assert setup.timers == []
-    assert task.status == TaskStatus.COMPLETED
+    assert task.status == TaskStatus.PENDING and task.step_to_execute == 0
+    assert all(s.status == TaskStatus.PENDING for s in task.steps)
+    assert str(task._id) not in tm._armed
+
+
+def test_a_one_shot_task_completes(setup):
+    task = _task("one", [{"run_at": 0, "repeat_every": 0, "last_run_at": 0}])
+    task.status = TaskStatus.RUNNING
+    task.step_to_execute = 1
+    tm._check_and_schedule_next_step(task)
+    assert setup.timers == [] and task.status == TaskStatus.COMPLETED
+
+
+def test_a_recurring_task_switched_off_and_on_resumes_once(setup):
+    task = _task("re", [{"repeat_every": 60}])
+    tm.TaskManager().run()
+    schedule = list(task.schedules)[0]
+    schedule.disabled = True
+    setup.timers.clear()
+    tm._check_and_schedule_next_step(task)
+    assert setup.timers == []
+    schedule.disabled = False
+    setup.now_s += 3600
+    tm.TaskManager().run()
+    tm.TaskManager().run()
+    assert len(setup.timers) == 1
+    assert task.status == TaskStatus.RUNNING
+
+
+def test_a_timer_used_up_by_a_trap_is_armed_again(setup):
+    """The step trapped before any await: the canister rolled back to the
+    timer's due time, and the one-shot timer is used up."""
+    _task("trap", [{"repeat_every": 60}])
+    tm.TaskManager().run()
+    assert len(setup.timers) == 1
+    setup.timers.clear()
+    setup.now_s += tm._ARM_MARGIN  # not yet overdue past the margin
+    tm.TaskManager().run()
+    assert setup.timers == []
+    setup.now_s += 3600
+    tm.TaskManager().run()
+    assert len(setup.timers) == 1
+
+
+def test_a_step_that_runs_is_never_armed_twice(setup):
+    """A step waiting for another canister: run() leaves it alone however
+    long it takes."""
+    task = _task("slow", [{"repeat_every": 60}])
+    tm.TaskManager().run()
+    tm._armed[str(task._id)] = tm._RUNNING  # what the callback sets first
+    setup.timers.clear()
+    setup.now_s += 3600
+    tm.TaskManager().run()
+    assert setup.timers == []
+
+
+def test_the_callback_marks_its_step_running_and_a_setup_error_lets_go(
+    setup, monkeypatch
+):
+    task = _task("cb", [{"repeat_every": 60}])
+    tm.TaskManager().run()
+    _, callback = setup.timers[0]
+    monkeypatch.setattr(
+        Task, "new_task_execution", lambda self: (_ for _ in ()).throw(KeyError("x"))
+    )
+    gen = callback()
+    with pytest.raises(StopIteration):
+        next(gen)
     assert str(task._id) not in tm._armed

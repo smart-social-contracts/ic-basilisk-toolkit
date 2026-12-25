@@ -362,12 +362,19 @@ def _local(what: str) -> None:
 
 
 def _local_open(path: str, mode: str = "r", what: str = "", private: bool = False):
-    """open() for a local path a session named. ``private``: a file written is
-    made with mode 0600, and a symbolic link in its place is refused."""
+    """open() for a local path a session named. ``private``: a file written
+    has mode 0600, also one that was there before (one that belongs to
+    someone else is refused), and a symbolic link in its place is refused."""
     _local(what or f"opening the local file {path}")
     if private and "w" in mode:
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        return os.fdopen(os.open(path, flags, 0o600), mode)
+        fd = os.open(path, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            os.close(fd)
+            raise
+        return os.fdopen(fd, mode)
     return open(path, mode)
 
 

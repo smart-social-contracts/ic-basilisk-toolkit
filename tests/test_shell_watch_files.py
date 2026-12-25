@@ -68,3 +68,12 @@ def test_watch_does_not_write_through_a_link(monkeypatch, tmp_path):
     with pytest.raises(OSError):
         _watch_until_quit(monkeypatch, str(tmp_path / "in"), str(outbox))
     assert target.read_text() == "keep\n"
+
+
+def test_a_watch_file_that_was_there_becomes_private(tmp_path):
+    path = tmp_path / "in"
+    path.write_text("x")
+    os.chmod(path, 0o644)
+    with shell._local_open(str(path), "w", private=True) as f:
+        f.write("")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
