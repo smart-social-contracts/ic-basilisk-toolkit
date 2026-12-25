@@ -411,6 +411,10 @@ def _run_icp_with_retries(
     timeout_s: int,
     attempts: int = 5,
 ) -> subprocess.CompletedProcess:
+    """Run an icp call; a query is tried again after a timeout or a transient
+    error, an update call is sent once: sent again, it could run twice."""
+    if "--query" not in cmd:
+        attempts = 1
     last: subprocess.CompletedProcess | None = None
     for attempt in range(attempts):
         try:
@@ -431,6 +435,20 @@ def _run_icp_with_retries(
         _time.sleep(min(2**attempt, 8))
 
     return last  # type: ignore[return-value]
+
+
+_UPDATE_MAY_HAVE_RUN = (
+    "It was an update call, sent once: it may have run on the canister. "
+    "Check its effect before sending it again."
+)
+
+
+def _update_failed(message: str, stderr: str = "") -> str:
+    """The error of an update call, with a warning when it may have run
+    (a timeout or an error on the way, not a reply from the canister)."""
+    if stderr and not _is_transient_icp_error(stderr):
+        return message
+    return f"{message}\n{_UPDATE_MAY_HAVE_RUN}"
 
 
 def canister_query(method: str, arg: str, canister: str, network: str = None) -> str:
@@ -458,10 +476,12 @@ def canister_exec(code: str, canister: str, network: str = None) -> str:
     try:
         r = _run_icp_with_retries(cmd, timeout_s=120)
         if r.returncode != 0:
-            return _format_exec_error(r.stderr.strip() or r.stdout.strip())
+            return _update_failed(
+                _format_exec_error(r.stderr.strip() or r.stdout.strip()), r.stderr
+            )
         return _parse_candid(r.stdout)
     except subprocess.TimeoutExpired:
-        return "[error] canister call timed out (120s)"
+        return _update_failed("[error] canister call timed out (120s)")
     except FileNotFoundError:
         return "[error] icp not found — install icp-cli"
 
@@ -2024,6 +2044,103 @@ def _candid_subaccount(hex_str):
     return f"opt {blob}"
 
 
+def _candid_bytes(data: bytes) -> str:
+    """Candid text for a blob with no backslash in it (vec of nat8), for
+    candid text inside code that canister_exec sends."""
+    return "vec { " + "; ".join(f"{b} : nat8" for b in data) + " }"
+
+
+def _candid_opt_subaccount(hex_str):
+    """Like _candid_subaccount, as an ``opt vec nat8`` literal; None if invalid."""
+    if _candid_subaccount(hex_str) is None:
+        return None
+    if not hex_str:
+        return "null"
+    return "opt " + _candid_bytes(bytes.fromhex(hex_str.strip().lower().zfill(64)))
+
+
+def _candid_label_hash(name: str) -> int:
+    """Candid's field and variant label hash."""
+    h = 0
+    for b in name.encode():
+        h = (h * 223 + b) % (1 << 32)
+    return h
+
+
+# Labels of an ICRC-1 transfer's answer: ic.candid_decode, with no types,
+# prints them as their hashes.
+_TRANSFER_LABELS = {
+    _candid_label_hash(n): n
+    for n in (
+        "Ok",
+        "Err",
+        "BadFee",
+        "BadBurn",
+        "InsufficientFunds",
+        "TooOld",
+        "CreatedInFuture",
+        "Duplicate",
+        "TemporarilyUnavailable",
+        "GenericError",
+        "expected_fee",
+        "min_burn_amount",
+        "balance",
+        "duplicate_of",
+        "error_code",
+        "message",
+    )
+}
+
+
+def _name_transfer_labels(text: str) -> str:
+    """Candid text with the transfer answer's label hashes named."""
+
+    def name(m):
+        label = _TRANSFER_LABELS.get(int(m.group(1).replace("_", "")))
+        return f"{label}{m.group(2)}" if label else m.group(0)
+
+    return re.sub(r"(?<![\w.])(\d[\d_]*)(\s*=)", name, text or "")
+
+
+def _transfer_outcome(response: str):
+    """``("ok", block)``, ``("err", text)`` or ``("unknown", text)`` for the
+    candid text of an icrc1_transfer answer. Only Ok is a transfer."""
+    named = _name_transfer_labels(response)
+    m = re.match(r"\s*\(\s*variant\s*\{\s*Ok\s*=\s*([\d_]+)", named)
+    if m:
+        return "ok", int(m.group(1).replace("_", ""))
+    if re.match(r"\s*\(\s*variant\s*\{\s*Err\s*=", named):
+        return "err", named.strip()
+    return "unknown", named.strip()
+
+
+def _wallet_transfer_message(data: dict) -> str:
+    """What a %wallet transfer result (written by the canister) means."""
+    sent = ""
+    if data.get("memo"):
+        sent = (
+            f" (created_at_time {data.get('created_at_time')}, "
+            f"memo {data.get('memo')})"
+        )
+    check = (
+        f"It may have been made: look for it in the ledger's history{sent} "
+        "before sending it again."
+    )
+    if "replied" not in data:
+        # A result an older shell wrote.
+        if not data.get("ok"):
+            return f"Transfer failed: {data.get('error', 'unknown error')}"
+        data = {"replied": True, "response": data.get("response", "")}
+    if not data["replied"]:
+        return f"Transfer failed: the ledger call was rejected: {data.get('error')}. {check}"
+    outcome, detail = _transfer_outcome(data.get("response", ""))
+    if outcome == "ok":
+        return f"Transfer successful: block {detail}{sent}"
+    if outcome == "err":
+        return f"Transfer failed: {detail}"
+    return f"Transfer outcome unknown, the ledger's answer: {detail}. {check}"
+
+
 def _wallet_balance(
     token: str, canister: str, network: str, subaccount: str = None
 ) -> str:
@@ -2126,12 +2243,22 @@ def _wallet_transfer(
 
     human = amount / (10**decimals)
 
-    to_sub_candid = _candid_subaccount(to_subaccount)
+    # vec nat8 literals: candid text inside the code canister_exec sends
+    # must hold no backslash.
+    to_sub_candid = _candid_opt_subaccount(to_subaccount)
     if to_sub_candid is None:
         return f"Invalid target subaccount hex: {to_subaccount}"
-    from_sub_candid = _candid_subaccount(from_subaccount)
+    from_sub_candid = _candid_opt_subaccount(from_subaccount)
     if from_sub_candid is None:
         return f"Invalid source subaccount hex: {from_subaccount}"
+
+    # A memo of its own for each transfer, and the canister's time as
+    # created_at_time: the ledger history shows whether a transfer whose
+    # outcome is unknown was made.
+    import secrets
+
+    memo = secrets.token_bytes(12)
+    memo_hex = memo.hex()
 
     # Generate canister code that sets up a timer callback
     esc_target = target.replace("'", "\\'")
@@ -2145,18 +2272,21 @@ def _wallet_transfer(
     transfer_code = (
         "import json as _json\n"
         "def _wallet_transfer_cb():\n"
+        "    _t = ic.time()\n"
+        f"    _sent = {{'created_at_time': _t, 'memo': '{memo_hex}'}}\n"
         "    try:\n"
-        f"        _args = ic.candid_encode('(record {{ to = record {{ owner = principal \"{esc_target}\"; subaccount = {to_sub_candid} }}; amount = {amount} : nat; fee = opt ({fee} : nat); memo = null; from_subaccount = {from_sub_candid}; created_at_time = null }})')\n"
+        f"        _tmpl = '(record {{ to = record {{ owner = principal \"{esc_target}\"; subaccount = {to_sub_candid} }}; amount = {amount} : nat; fee = opt ({fee} : nat); memo = opt {_candid_bytes(memo)}; from_subaccount = {from_sub_candid}; created_at_time = opt (__T__ : nat64) }})'\n"
+        "        _args = ic.candid_encode(_tmpl.replace('__T__', str(_t)))\n"
         f"        _result = yield ic.call_raw('{ledger}', 'icrc1_transfer', _args, 0)\n"
         "        if hasattr(_result, 'Ok') and _result.Ok is not None:\n"
         "            _decoded = ic.candid_decode(_result.Ok)\n"
-        "            _out = _json.dumps({'ok': True, 'response': str(_decoded)})\n"
+        "            _out = _json.dumps({'replied': True, 'response': str(_decoded), **_sent})\n"
         "        elif hasattr(_result, 'Err') and _result.Err is not None:\n"
-        "            _out = _json.dumps({'ok': False, 'error': str(_result.Err)})\n"
+        "            _out = _json.dumps({'replied': False, 'error': str(_result.Err), **_sent})\n"
         "        else:\n"
-        "            _out = _json.dumps({'ok': True, 'response': str(_result)})\n"
+        "            _out = _json.dumps({'replied': True, 'response': str(_result), **_sent})\n"
         "    except Exception as _e:\n"
-        "        _out = _json.dumps({'ok': False, 'error': str(_e)})\n"
+        "        _out = _json.dumps({'replied': True, 'response': 'error: ' + str(_e), **_sent})\n"
         "    with open('/tmp/_wallet_result.txt', 'w') as _f:\n"
         "        _f.write(_out)\n"
         "    try:\n"
@@ -2177,7 +2307,11 @@ def _wallet_transfer(
     # Send the code to canister
     result = canister_exec(transfer_code, canister, network)
     if result is None or "WALLET_TRANSFER_INITIATED" not in (result or ""):
-        return f"[error] failed to initiate transfer: {result}"
+        return (
+            f"[error] failed to initiate transfer: {result}\n"
+            f"If the call may have run, %wallet result shows the outcome; the "
+            f"transfer's memo is {memo_hex}."
+        )
 
     print(
         f"Transferring {human:.{decimals}f} {symbol} ({amount} e{decimals}) to {target}..."
@@ -2202,15 +2336,13 @@ def _wallet_transfer(
             json_str = poll_result.split("WALLET_RESULT:", 1)[1].strip()
             try:
                 data = json.loads(json_str)
-                if data.get("ok"):
-                    return f"Transfer successful: {data.get('response', '')}"
-                else:
-                    return f"Transfer failed: {data.get('error', 'unknown error')}"
             except json.JSONDecodeError:
                 return f"Transfer result: {json_str}"
+            return _wallet_transfer_message(data)
 
     return (
         "[timeout] Transfer initiated but result not yet available. Use: %wallet result"
+        f" (memo {memo_hex})"
     )
 
 
@@ -2230,12 +2362,9 @@ def _wallet_result(canister: str, network: str) -> str:
         json_str = result.split("WALLET_RESULT:", 1)[1].strip()
         try:
             data = json.loads(json_str)
-            if data.get("ok"):
-                return f"Last transfer: OK — {data.get('response', '')}"
-            else:
-                return f"Last transfer: FAILED — {data.get('error', 'unknown')}"
         except json.JSONDecodeError:
             return f"Last transfer result: {json_str}"
+        return "Last transfer: " + _wallet_transfer_message(data)
     return result or "No wallet result found."
 
 
@@ -3321,10 +3450,10 @@ def _wget(url: str, dest: str, canister: str, network: str) -> str:
     try:
         r = _run_icp_with_retries(cmd, timeout_s=120)
         if r.returncode != 0:
-            return f"[icp error] {r.stderr.strip()}"
+            return _update_failed(f"[icp error] {r.stderr.strip()}", r.stderr)
         return _parse_candid(r.stdout)
     except subprocess.TimeoutExpired:
-        return "[error] download timed out (120s)"
+        return _update_failed("[error] download timed out (120s)")
     except FileNotFoundError:
         return "[error] icp not found — install icp-cli"
 
