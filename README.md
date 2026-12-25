@@ -273,6 +273,32 @@ See [docs/SCHEMA_UPGRADE_CHECKING.md](docs/SCHEMA_UPGRADE_CHECKING.md) for the f
 - [ic-python-db](https://github.com/smart-social-contracts/ic-python-db) — Persistent entity ORM
 - [ic-python-logging](https://github.com/smart-social-contracts/ic-python-logging) — Structured logging
 
+## IC tests
+
+The IC Tests workflow (`.github/workflows/test-ic.yml`) builds the test canister
+in `tests/test_canister`, installs it on a local network in each job and runs the
+canister tests against it. The same, by hand, from the repository root:
+
+```bash
+pip install ic-basilisk ic-python-db ic-python-logging pytest asyncssh && pip install -e .
+(cd tests/test_canister && CANISTER_CANDID_PATH=./shell_test.did python -m basilisk shell_test src/main.py)
+export ICP_PROJECT_ROOT=$PWD/tests/test_canister   # icp finds the test canister's network here
+icp network start -d
+icp deploy shell_test
+export BASILISK_TEST_CANISTER=$(icp canister status shell_test --id-only) BASILISK_TEST_NETWORK=local
+PYTHONPATH=. python -m pytest tests/test_tasks.py -v -m "not mainnet" -o addopts=
+icp network stop
+```
+
+Tests marked `mainnet` call canisters that only IC mainnet has: the exchange rate
+canister (`tests/test_fx.py`) and the ckBTC, ckUSDC and ckETH ledgers and indexes
+(`tests/test_wallet_shell.py`). The workflow leaves them out. To run them by hand,
+install the test canister on a mainnet canister you control, then:
+
+```bash
+BASILISK_TEST_CANISTER=<canister-id> BASILISK_TEST_NETWORK=ic \
+  PYTHONPATH=. python -m pytest -m mainnet -v -o addopts=
+```
 
 ## Disclaimer
 
