@@ -61,7 +61,7 @@ cs = CryptoService(vetkey_service)
 cs.grant_access("my-scope", target_principal, wrapped_dek_hex)  # wrapped client-side
 cs.create_group("team")
 cs.add_member("team", principal)
-cs.grant_group_access("my-scope", "team")
+cs.grant_group_access("my-scope", "team", wrapped_deks)  # {principal: wrapped hex}
 cs.revoke_access("my-scope", principal)
 ```
 </td></tr>
