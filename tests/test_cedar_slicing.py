@@ -44,6 +44,15 @@ class TestUid:
     def test_uid_text_format(self, slicer):
         assert slicer.uid("User", "alice") == 'TodoApp::User::"alice"'
 
+    def test_uid_text_escapes_the_id(self, slicer):
+        assert slicer.uid("TodoList", '1"') == r'TodoApp::TodoList::"1\""'
+        assert slicer.uid("TodoList", "a\\b") == r'TodoApp::TodoList::"a\\b"'
+        assert slicer.uid("TodoList", "a\nb") == r'TodoApp::TodoList::"a\u{a}b"'
+        # One id, however it is quoted: nothing ends the literal early.
+        uid = slicer.uid("TodoList", '1" in TodoApp::Group::"admins')
+        body = uid[len('TodoApp::TodoList::"') : -1]
+        assert '"' not in body.replace('\\"', "")
+
     def test_uid_json_format(self, slicer):
         assert slicer.uid_json("TodoItem", "1") == {
             "type": "TodoApp::TodoItem",
