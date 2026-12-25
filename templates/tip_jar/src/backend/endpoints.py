@@ -5,12 +5,12 @@ the basilisk build system and exposed in the Candid interface.  They must
 be imported into ``main.py`` (via ``from endpoints import *``) so the Rust
 dispatcher can find them in the entry module's global namespace at runtime.
 
-The controller-only methods, ``withdraw`` and ``read_secret_notes``, are
-declared in ``main.py`` with their guard.  Their bodies are here as plain
-functions, ``_withdraw`` and ``_read_secret_notes``, with no decorator and
-a name of their own: the build keeps the first declaration of a method
-name it finds, so a second, unguarded declaration here would be the one
-the canister exposes.
+The controller-only methods (``withdraw``, ``read_secret_notes``, the file
+methods, ``download_page`` and the two timer methods) are declared in
+``main.py`` with their guard.  Their bodies are here as plain functions
+with a leading underscore, no decorator and a name of their own: the build
+keeps the first declaration of a method name it finds, so a second,
+unguarded declaration here would be the one the canister exposes.
 
 Sections:
   1. Query endpoints   — read-only, no inter-canister calls
@@ -199,9 +199,9 @@ def whoami() -> text:
     return str(ic.caller())
 
 
-@query
-def read_file_endpoint(path: text) -> text:
-    """Read a file from the canister's persistent filesystem."""
+def _read_file_endpoint(path: str) -> str:
+    """The body of ``read_file_endpoint`` (controllers only, declared in main.py): read a file of the canister's
+    persistent filesystem."""
     try:
         with open(path, "r") as f:
             return f.read()
@@ -209,9 +209,9 @@ def read_file_endpoint(path: text) -> text:
         return f"File not found: {path}"
 
 
-@query
-def list_files(path: text) -> text:
-    """List files in a directory on the canister filesystem."""
+def _list_files(path: str) -> str:
+    """The body of ``list_files`` (controllers only, declared in main.py): list a directory of the canister's
+    filesystem."""
     try:
         entries = os.listdir(path or "/")
         return "\n".join(entries) or "(empty)"
@@ -269,9 +269,9 @@ def register_tip(donor_name: text, amount: nat64, message: text, message_type: t
     })
 
 
-@update
-def write_file_endpoint(path: text, content: text) -> text:
-    """Write a file to the canister's persistent filesystem."""
+def _write_file_endpoint(path: str, content: str) -> str:
+    """The body of ``write_file_endpoint`` (controllers only, declared in main.py): write a file to the canister's
+    persistent filesystem."""
     parent = os.path.dirname(path)
     if parent and parent != "/":
         os.makedirs(parent, exist_ok=True)
@@ -280,18 +280,16 @@ def write_file_endpoint(path: text, content: text) -> text:
     return f"Wrote {len(content)} bytes to {path}"
 
 
-@update
-def start_fx_timer(interval_secs: nat64) -> text:
-    """Start a periodic timer that refreshes FX rates every N seconds."""
+def _start_fx_timer(interval_secs: int) -> str:
+    """The body of ``start_fx_timer`` (controllers only, declared in main.py): a periodic timer every N seconds."""
     def on_tick():
         logger.info(f"FX refresh tick at {ic.time()}")
     timer_id = ic.set_timer_interval(interval_secs, on_tick)
     return f"Started periodic FX timer id={timer_id}, interval={interval_secs}s"
 
 
-@update
-def schedule_once(delay_secs: nat64) -> text:
-    """Schedule a one-shot timer that fires after N seconds."""
+def _schedule_once(delay_secs: int) -> str:
+    """The body of ``schedule_once`` (controllers only, declared in main.py): a one-shot timer after N seconds."""
     def on_fire():
         logger.info("One-shot timer fired!")
     timer_id = ic.set_timer(delay_secs, on_fire)
@@ -434,14 +432,13 @@ def refresh_fx() -> Async[text]:
 
 @update
 def submit_secret_note(sender_name: text, note_text: text) -> text:
-    """Submit an encrypted note that only the canister owner can read.
+    """Submit a note that ``read_secret_notes`` returns to the canister's controllers.
 
-    The note is encrypted at rest using a key derived from the
-    canister's secret scope.  Only canister controllers can decrypt
-    via the ``read_secret_notes`` query.
-
-    In production, combine this with vetKey-derived keys and
-    AES-GCM encryption on the client side for true end-to-end security.
+    The note is stored XOR-ed with a key that is a constant in this source
+    (the sha256 of a fixed text), so the "encryption" protects nothing:
+    anyone with the source and the stored bytes reads the note. It only shows
+    the API. Real secret notes need a key from vetKeys (and, end to end,
+    encryption on the client side, such as AES-GCM).
     """
     import hashlib
     scope_hash = hashlib.sha256(b"tip_jar_secrets").digest()
@@ -460,7 +457,8 @@ def submit_secret_note(sender_name: text, note_text: text) -> text:
 def _read_secret_notes() -> str:
     """The body of ``read_secret_notes``, which main.py declares for controllers only.
 
-    Decrypts the stored notes and returns them as JSON.
+    Undoes the XOR with the constant key (see ``submit_secret_note``: it protects nothing) and returns the notes as
+    JSON.
     """
     import hashlib
     scope_hash = hashlib.sha256(b"tip_jar_secrets").digest()
@@ -509,9 +507,9 @@ def _withdraw(token_name: str, to_principal: str, amount: int):
     return json.dumps({"token": token_name, "to": to_principal, "amount": amount, "result": result})
 
 
-@update
-def download_page(url: text, dest: text) -> Async[text]:
-    """Download a web page via HTTP outcall and save to the filesystem.
+def _download_page(url: str, dest: str):
+    """The body of ``download_page`` (controllers only, declared in main.py): download a web page via HTTP outcall
+    and save it to the filesystem. Each call attaches 30 billion cycles of the canister's.
 
     Demonstrates IC HTTP outcalls through the management canister.
     The ``http_transform`` query strips non-deterministic headers so

@@ -20,8 +20,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY_FOLDERS = sorted({p.parent for p in (ROOT / "templates").glob("*/src/**/main.py")} | {ROOT / "tests/test_canister/src"})
 TIP_JAR = ROOT / "templates" / "tip_jar"
-CONTROLLERS_ONLY = {"withdraw": "guard_against_non_controllers", "read_secret_notes": "guard_against_non_controllers",
-                    "__shell__": "guard_against_non_controllers"}
+CONTROLLERS_ONLY = {name: "guard_against_non_controllers" for name in (
+    "withdraw", "read_secret_notes", "read_file_endpoint", "list_files", "write_file_endpoint", "download_page",
+    "start_fx_timer", "schedule_once", "__shell__")}
 
 
 def declared(folder: Path) -> dict[str, list[tuple[str, object]]]:
@@ -65,6 +66,16 @@ def test_the_tip_jar_build_keeps_the_guard_of_its_controller_only_methods():
     assert {name: (methods.get(name) or {}).get("guard") for name in CONTROLLERS_ONLY} == CONTROLLERS_ONLY
 
 
+def test_the_tip_jar_turns_browse_off():
+    """basilisk's __browse__ answers every caller with the stable memory, the notes included."""
+    tree = ast.parse((TIP_JAR / "src" / "backend" / "main.py").read_text())
+    features = next(ast.literal_eval(n.value) for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "__basilisk_features__" for t in n.targets))
+    assert "browse" not in features
+    for did in (TIP_JAR / "tip_jar_backend.did", TIP_JAR / "src" / "backend" / "tip_jar_backend.did"):
+        assert "__browse__" not in did.read_text(), did
+
+
 def wasm_metadata(wasm: bytes) -> dict:
     """The method metadata basilisk writes into the wasm: one JSON object, keys sorted, from `{"lifecycle":`."""
     at = wasm.find(b'{"lifecycle":')
@@ -84,3 +95,6 @@ def test_the_built_tip_jar_guards_its_controller_only_methods(tmp_path):
     guards = {m["name"]: m.get("guard") for m in meta["methods"]}
     for name, guard in CONTROLLERS_ONLY.items():
         assert guards.get(name) == guard, f"{name} is built with guard {guards.get(name)!r}"
+    assert "__browse__" not in guards
+    assert (work / "tip_jar_backend.did").read_text() == (TIP_JAR / "tip_jar_backend.did").read_text(), \
+        "the committed tip_jar_backend.did is not what the build writes"
