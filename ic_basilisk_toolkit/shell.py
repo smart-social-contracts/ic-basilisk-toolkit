@@ -1251,8 +1251,15 @@ def _task_create_code(rest: str) -> str:
 
     esc_name = name.replace("'", "\\'")
 
+    # One name, one task: a name already taken creates nothing. The database refuses a
+    # second entity with the same alias since ic-python-db 0.17.0; before, it took it.
     code = (
-        _TASK_RESOLVE + _TASK_UNAVAILABLE + "if 'Task' in dir():\n"
+        _TASK_RESOLVE + _TASK_UNAVAILABLE + "_taken = None\n"
+        "if 'Task' in dir():\n"
+        f"    _taken = Task['name', '{esc_name}']\n"
+        "if _taken is not None:\n"
+        "    print('Not created: the name %r is taken by task %s' % (_taken.name, _taken._id))\n"
+        "elif 'Task' in dir():\n"
         f"    _t = Task(name='{esc_name}', status='pending')\n"
     )
 
