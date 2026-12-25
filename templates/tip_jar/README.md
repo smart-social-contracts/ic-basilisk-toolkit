@@ -48,9 +48,14 @@ icp deploy
 
 # 3. Try it out
 icp canister call tip_jar_backend status
-icp canister call tip_jar_backend register_donor '("Alice")'
-icp canister call tip_jar_backend leave_message '("Alice", "Hello world!")'
+# A tip: register it (name, amount in the token's smallest unit, message, "public" or "secret", token), send the
+# tokens to the canister, then verify it with the pending_id the first call returned. A tip counts once its transfer
+# is on the token's ledger (on a network that has that ledger and its indexer).
+icp canister call tip_jar_backend register_tip '("Alice", 100_000 : nat64, "Hello world!", "public", "ICP")'
+icp canister call tip_jar_backend verify_tip '(1 : nat64)'
 icp canister call tip_jar_backend get_leaderboard
+icp canister call tip_jar_backend get_messages '(10 : nat64)'
+icp canister call tip_jar_backend submit_secret_note '("Alice", "for the owner")'   # read back by a controller only
 
 # 4. Open the frontend
 echo "http://$(icp canister id tip_jar_frontend).localhost:4943"
