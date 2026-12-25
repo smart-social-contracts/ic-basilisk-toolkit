@@ -54,6 +54,16 @@ class Post(SecureEntity):
 User.posts = OneToMany("Post", "user")
 
 
+class Comment(SecureEntity):
+    __owner_field__ = "author"
+
+    author = String(max_length=64)
+    post = ManyToOne("Post", "comments")
+
+
+Post.comments = OneToMany("Comment", "post")
+
+
 class FakeModule:
     """Stands in for _basilisk_cedar."""
 
@@ -791,3 +801,81 @@ class TestShellSandboxes:
         assert sandbox["closed"] == [1] and "p0" not in orm._sandboxes
         sandbox["budget_out"] = False
         assert self._call(orm, sandbox, "p0") == "ran in 2"
+
+
+class TestParentAndChildChecks:
+    """A child's create checks entity.update on every parent, whatever the
+    parent's owner field; a delete checks entity.delete on every child before
+    anything is deleted."""
+
+    def _record(self, orm, monkeypatch, deny=lambda action, rtype, rid: False):
+        seen = []
+
+        def is_authorized(
+            principal_id,
+            action,
+            resource_type="",
+            resource_id="",
+            resource_row=None,
+            entities=None,
+            context=None,
+        ):
+            seen.append((action, resource_type, resource_id))
+            return not deny(action, resource_type, resource_id)
+
+        monkeypatch.setattr(orm.engine, "is_authorized", is_authorized)
+        return seen
+
+    def test_parent_with_a_relation_owner_is_checked(self, fake_cedar, monkeypatch):
+        alice = User(id="alice")
+        bob = User(id="bob")
+        orm = setup_secure_orm(
+            [Post, Comment], "TodoApp", principal_type="User", principal_entity=User
+        )
+        post = orm.handle_rpc(bob._id, "post.create", {"title": "Bob's"})
+        seen = self._record(
+            orm, monkeypatch, deny=lambda a, t, i: a == "entity.update" and t == "Post"
+        )
+        with pytest.raises(PermissionError, match="denied"):
+            orm.handle_rpc(alice._id, "comment.create", {"post_id": post["id"]})
+        assert ("entity.update", "Post", post["id"]) in seen
+        assert Comment.count() == 0
+
+    def test_own_principal_row_is_not_checked(self, fake_cedar, monkeypatch):
+        alice = User(id="alice")
+        orm = setup_secure_orm(
+            [Post], "TodoApp", principal_type="User", principal_entity=User
+        )
+        seen = self._record(orm, monkeypatch)
+        orm.handle_rpc(alice._id, "post.create", {"title": "Mine"})
+        assert [s for s in seen if s[0] == "entity.update"] == []
+
+    def test_child_delete_is_checked_first(self, fake_cedar, monkeypatch):
+        orm = _make_orm(fake_cedar)
+        lst = orm.handle_rpc("alice", "todo_list.create", {"title": "L"})
+        items = [
+            orm.handle_rpc(
+                "alice", "todo_item.create", {"title": t, "todo_list_id": lst["id"]}
+            )["id"]
+            for t in ("a", "b")
+        ]
+        seen = self._record(
+            orm,
+            monkeypatch,
+            deny=lambda a, t, i: a == "entity.delete" and i == items[1],
+        )
+        with pytest.raises(PermissionError, match="denied"):
+            orm.handle_rpc("alice", "todo_list.delete", {"id": lst["id"]})
+        assert TodoList.load(lst["id"]) is not None
+        assert all(TodoItem.load(i) is not None for i in items)
+        assert ("entity.delete", "TodoItem", items[0]) in seen
+
+    def test_delete_with_children_allowed(self, fake_cedar):
+        orm = _make_orm(fake_cedar)
+        lst = orm.handle_rpc("alice", "todo_list.create", {"title": "L"})
+        item = orm.handle_rpc(
+            "alice", "todo_item.create", {"title": "a", "todo_list_id": lst["id"]}
+        )
+        orm.handle_rpc("alice", "todo_list.delete", {"id": lst["id"]})
+        assert TodoList.load(lst["id"]) is None
+        assert TodoItem.load(item["id"]) is None

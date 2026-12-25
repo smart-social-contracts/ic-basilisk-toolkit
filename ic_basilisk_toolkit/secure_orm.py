@@ -722,22 +722,21 @@ class SecureORM:
                 raise RpcError(f"{self.engine.principal_type} {principal_id} not found")
             relation_kwargs[owner_field] = principal_row
 
-        # Creating a child row mutates the parent's content, so every resolved
-        # ManyToOne parent with an owner field must pass an update check —
-        # otherwise anyone could attach rows to another user's entities.
-        for parent_row in relation_kwargs.values():
+        # Creating a child row changes its parent, so every resolved ManyToOne
+        # parent passes an update check, whatever its owner field is. The one
+        # left out is the principal's own row, which the ORM set as owner.
+        for rel_name, parent_row in relation_kwargs.items():
+            if force_owner_relation and rel_name == owner_field:
+                continue
             parent_cls = type(parent_row)
-            parent_fields = self._schema.get(parent_cls.__name__, {}).get("fields", {})
-            parent_owner = getattr(parent_cls, "__owner_field__", "owner")
-            if parent_owner in parent_fields:
-                self.engine.check(
-                    principal_id,
-                    "entity.update",
-                    parent_cls.__name__,
-                    parent_row._id,
-                    parent_row,
-                    context=self._shell_context,
-                )
+            self.engine.check(
+                principal_id,
+                "entity.update",
+                parent_cls.__name__,
+                parent_row._id,
+                parent_row,
+                context=self._shell_context,
+            )
         scalar_kwargs = {
             k: v
             for k, v in kwargs.items()
@@ -886,18 +885,28 @@ class SecureORM:
             row,
             context=self._shell_context,
         )
-        # Cascade to OneToMany children: they are owned through this row, so the
-        # check above already covers them.
+        # Cascade to OneToMany children. Each child passes its own delete
+        # check first; one refused, nothing is deleted.
         descriptor = self._schema.get(cls.__name__, {})
+        children: List[Entity] = []
         for rel_name, rel_desc in descriptor.get("relationships", {}).items():
             if rel_desc.get("type") != "OneToMany":
                 continue
             try:
-                children = list(getattr(row, rel_name) or [])
+                children.extend(list(getattr(row, rel_name) or []))
             except Exception:
                 continue
-            for child in children:
-                child.delete()
+        for child in children:
+            self.engine.check(
+                principal_id,
+                "entity.delete",
+                type(child).__name__,
+                child._id,
+                child,
+                context=self._shell_context,
+            )
+        for child in children:
+            child.delete()
         row.delete()
         return {"deleted": row_id}
 
