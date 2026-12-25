@@ -1047,110 +1047,43 @@ class TestCryptoShareGroup:
             _cleanup_all()
 
 
-class TestCryptoEncryptDecryptFile:
-    """Test %crypto encrypt/decrypt files on live canister."""
+class TestCryptoEncryptIsRefusedLive:
+    """%crypto encrypt, decrypt, encrypt-text and decrypt-text refuse on a live
+    canister, and a file they name stays as it was."""
 
     @pytest.mark.usefixtures("_resolve_crypto")
-    def test_encrypt_decrypt_file_roundtrip(self, canister, network):
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "%crypto encrypt {path} --scope default",
+            "%crypto decrypt {path}",
+            "%crypto encrypt-text hello",
+            "%crypto decrypt-text enc:v=2:iv=aa:d=bb",
+        ],
+    )
+    def test_refused_and_the_file_unchanged(self, canister, network, command):
         path = "/_test_crypto_file.txt"
-        content = "Hello, encrypted world!"
+        content = "Hello, world"
         try:
-            # Write a file to canister
             exec_on_canister(
                 f"with open('{path}', 'w') as f:\n"
                 f"    f.write('{content}')\n"
                 "print('wrote file')\n"
             )
-
-            # Encrypt it
-            enc_result = magic_on_canister(f"%crypto encrypt {path} --scope default")
-            assert "Encrypted" in enc_result
-            assert str(len(content)) in enc_result
-
-            # Verify it's encrypted
-            cat_result = exec_on_canister(
+            result = magic_on_canister(command.format(path=path))
+            assert result == _CRYPTO_NOT_ENCRYPTED
+            cat = exec_on_canister(
                 f"with open('{path}', 'r') as f:\n" f"    print(f.read())\n"
             )
-            assert cat_result.startswith("enc:v=2:")
-
-            # Decrypt it
-            dec_result = magic_on_canister(f"%crypto decrypt {path}")
-            assert "Decrypted" in dec_result
-
-            # Verify contents restored
-            cat_after = exec_on_canister(
-                f"with open('{path}', 'r') as f:\n" f"    print(f.read())\n"
-            )
-            assert cat_after == content
+            assert cat == content
         finally:
             exec_on_canister(
-                f"import os; os.remove('{path}') if os.path.exists('{path}') else None"
+                "import os\n"
+                "try:\n"
+                f"    os.remove('{path}')\n"
+                "except OSError:\n"
+                "    pass\n"
             )
-
-    @pytest.mark.usefixtures("_resolve_crypto")
-    def test_encrypt_already_encrypted_file(self, canister, network):
-        path = "/_test_crypto_already_enc.txt"
-        try:
-            exec_on_canister(
-                f"with open('{path}', 'w') as f:\n"
-                f"    f.write('enc:v=2:iv=aabb:d=ccdd')\n"
-                "print('wrote')\n"
-            )
-            result = magic_on_canister(f"%crypto encrypt {path}")
-            assert "Already encrypted" in result
-        finally:
-            exec_on_canister(
-                f"import os; os.remove('{path}') if os.path.exists('{path}') else None"
-            )
-
-    @pytest.mark.usefixtures("_resolve_crypto")
-    def test_encrypt_nonexistent_file(self):
-        result = magic_on_canister("%crypto encrypt /_test_crypto_nofile_xyz.txt")
-        assert "No such file" in result
-
-    @pytest.mark.usefixtures("_resolve_crypto")
-    def test_decrypt_nonexistent_file(self):
-        result = magic_on_canister("%crypto decrypt /_test_crypto_nofile_xyz.txt")
-        assert "No such file" in result
-
-    @pytest.mark.usefixtures("_resolve_crypto")
-    def test_decrypt_plaintext_file(self, canister, network):
-        path = "/_test_crypto_plain.txt"
-        try:
-            exec_on_canister(
-                f"with open('{path}', 'w') as f:\n"
-                f"    f.write('just plain text')\n"
-                "print('wrote')\n"
-            )
-            result = magic_on_canister(f"%crypto decrypt {path}")
-            assert "Not encrypted" in result
-        finally:
-            exec_on_canister(
-                f"import os; os.remove('{path}') if os.path.exists('{path}') else None"
-            )
-
-
-class TestCryptoEncryptDecryptText:
-    """Test %crypto encrypt-text/decrypt-text on live canister."""
-
-    @pytest.mark.usefixtures("_resolve_crypto")
-    def test_encrypt_text_produces_ciphertext(self):
-        result = magic_on_canister("%crypto encrypt-text hello")
-        assert result.startswith("enc:v=2:")
-
-    @pytest.mark.usefixtures("_resolve_crypto")
-    def test_encrypt_decrypt_text_roundtrip(self, canister, network):
-        plaintext = "SecretMessage123"
-        enc_result = magic_on_canister(f"%crypto encrypt-text {plaintext}")
-        assert enc_result.startswith("enc:v=2:")
-
-        dec_result = magic_on_canister(f"%crypto decrypt-text {enc_result}")
-        assert dec_result == plaintext
-
-    @pytest.mark.usefixtures("_resolve_crypto")
-    def test_decrypt_invalid_text(self):
-        result = magic_on_canister("%crypto decrypt-text plaintext_not_encrypted")
-        assert "Not in encrypted format" in result
 
 
 class TestCryptoGroupRemoveRevokesEnvelopes:
@@ -1192,9 +1125,9 @@ class TestCryptoGroupRemoveRevokesEnvelopes:
 
 class TestCryptoE2ELifecycle:
     """
-    Full end-to-end test: create group, add members, init scope,
-    share with group, encrypt file, verify envelopes, revoke,
-    clean up. Tests the complete workflow on a live canister.
+    Full end-to-end test: create group, add members, store the caller's
+    envelope, share with group, %crypto encrypt refused, verify envelopes,
+    revoke, clean up. Tests the complete workflow on a live canister.
     """
 
     @pytest.mark.usefixtures("_resolve_crypto")
@@ -1236,26 +1169,14 @@ class TestCryptoE2ELifecycle:
             assert p2 in envs
             assert "(self)" in envs
 
-            # 7. Write and encrypt a file
+            # 7-10. %crypto encrypt refuses (%vetkey encrypts); the file stays
             exec_on_canister(
                 f"with open('{filepath}', 'w') as f:\n"
                 f"    f.write('{content}')\n"
                 "print('wrote')\n"
             )
             r = magic_on_canister(f"%crypto encrypt {filepath} --scope {scope}")
-            assert "Encrypted" in r
-
-            # 8. Verify file is encrypted
-            cat = exec_on_canister(
-                f"with open('{filepath}', 'r') as f:\n" f"    print(f.read())\n"
-            )
-            assert cat.startswith("enc:v=2:")
-
-            # 9. Decrypt file
-            r = magic_on_canister(f"%crypto decrypt {filepath}")
-            assert "Decrypted" in r
-
-            # 10. Verify original content
+            assert r == _CRYPTO_NOT_ENCRYPTED
             cat = exec_on_canister(
                 f"with open('{filepath}', 'r') as f:\n" f"    print(f.read())\n"
             )
