@@ -33,6 +33,34 @@ from .status import TaskExecutionStatus, TaskStatus
 logger = get_logger("ic_basilisk_toolkit.task_manager")
 
 
+# The tasks with a timer in this canister: task id -> the time (s) the timer
+# is due, or _RUNNING once its step has started. Timers and this dict both go
+# at an upgrade. run() arms a RUNNING task again only when it is not here, or
+# when its timer is more than _ARM_MARGIN s overdue: a step that trapped
+# before its first await rolled back to that due time, and its one-shot timer
+# is used up. A step that traps after its first await stays stopped until the
+# next upgrade: it may already have acted outside the canister, and running
+# it again by itself could do that twice.
+_armed: dict = {}
+_RUNNING = "running"
+_ARM_MARGIN = 60
+
+
+def _arm(task: Task, step: TaskStep, delay: int) -> None:
+    """Set the one timer that runs ``step`` of ``task`` after ``delay`` s."""
+    callback_function = _create_timer_callback(step, task)
+    step.timer_id = ic.set_timer(Duration(delay), callback_function)
+    _armed[str(task._id)] = get_now() + int(delay or 0)
+
+
+def _has_live_timer(task: Task, now: int) -> bool:
+    """True while the task's timer is set and not overdue, or its step runs."""
+    due = _armed.get(str(task._id))
+    if due is None:
+        return False
+    return due == _RUNNING or now <= due + _ARM_MARGIN
+
+
 def get_now() -> int:
     """Get current IC time in seconds."""
     return int(round(ic.time() / 1e9))
@@ -82,51 +110,44 @@ def _check_and_schedule_next_step(task: Task) -> void:
                 f"for task {task.name}"
             )
 
-            callback_function = _create_timer_callback(step, task)
-            step.timer_id = ic.set_timer(
-                Duration(step.run_next_after), callback_function
-            )
+            _arm(task, step, step.run_next_after)
             step.status = TaskStatus.RUNNING
             task.step_to_execute += 1
         else:
             logger.info(f"Task {task.name} completed all steps")
             task.status = TaskStatus.COMPLETED
+            _armed.pop(str(task._id), None)
 
             now = get_now()
 
-            # Check if this is a recurring task and schedule next execution
+            # A recurring task gets one timer for its next run: from the first
+            # enabled schedule that repeats, however many there are. With
+            # repeating schedules all disabled, it waits as PENDING, and run()
+            # takes it up again when one is enabled.
             for schedule in task.schedules:
-                if schedule.repeat_every and schedule.repeat_every > 0:
-                    logger.info(
-                        f"Task {task.name} is recurring, scheduling next "
-                        f"execution in {schedule.repeat_every}s"
-                    )
-                    task.status = TaskStatus.RUNNING
+                if not (schedule.repeat_every and schedule.repeat_every > 0):
+                    continue
+                if schedule.disabled:
+                    logger.info(f"Skipping disabled schedule for task {task.name}")
+                    task.status = TaskStatus.PENDING
                     task.step_to_execute = 0
-                    # Reset all step statuses
                     for step in task.steps:
                         step.status = TaskStatus.PENDING
-                    step = list(task.steps)[task.step_to_execute]
-                    callback_function = _create_timer_callback(step, task)
-
-                    in_seconds = schedule.repeat_every
-
-                    logger.info(f"schedule.last_run_at : {schedule.last_run_at}")
-                    logger.info(f"schedule.repeat_every: {schedule.repeat_every}")
-                    logger.info(f"now                  : {now}")
-                    logger.info(f"in_seconds           : {in_seconds}")
-
-                    schedule.last_run_at = now
-
-                    if schedule.disabled:
-                        logger.info(f"Skipping disabled schedule for task {task.name}")
-                        continue
-
-                    logger.info(f"Scheduling time in {in_seconds} seconds")
-                    step.timer_id = ic.set_timer(
-                        Duration(in_seconds), callback_function
-                    )
-                    task.step_to_execute += 1
+                    continue
+                in_seconds = schedule.repeat_every
+                logger.info(
+                    f"Task {task.name} is recurring, scheduling next "
+                    f"execution in {in_seconds}s (last run {schedule.last_run_at}, "
+                    f"now {now})"
+                )
+                task.status = TaskStatus.RUNNING
+                task.step_to_execute = 0
+                for step in task.steps:
+                    step.status = TaskStatus.PENDING
+                schedule.last_run_at = now
+                _arm(task, list(task.steps)[0], in_seconds)
+                task.step_to_execute += 1
+                break
 
     except Exception as e:
         logger.error(
@@ -156,6 +177,8 @@ def _create_timer_callback(step: TaskStep, task: Task) -> Callable:
             # Relationships resolve via persisted reverse indexes (ic-python-db >= 0.9).
             _task = Task.load(task_id)
             _step = list(_task.steps)[[str(s._id) for s in _task.steps].index(step_id)]
+            # The step has started: run() does not arm it again (see _armed).
+            _armed[task_id] = _RUNNING
             logger.info(
                 f"Executing {'async' if is_async else 'sync'} timer callback "
                 f"for task {_task.name}"
@@ -191,9 +214,11 @@ def _create_timer_callback(step: TaskStep, task: Task) -> Callable:
 
                 _step.status = TaskStatus.FAILED
                 _task.status = TaskStatus.FAILED
+                _armed.pop(task_id, None)
         except Exception as e:
             logger.error(f"Timer callback setup error: {e}")
             logger.error(traceback.format_exc())
+            _armed.pop(task_id, None)
 
     return timer_callback
 
@@ -230,6 +255,10 @@ class TaskManager:
 
         for task in all_tasks:
             logger.info(f"Checking task {task.name}: {task.status}")
+            if task.status == TaskStatus.RUNNING and _has_live_timer(task, now):
+                # Its timer is set, or its step runs: arming it again would
+                # run it twice.
+                continue
             if task.status == TaskStatus.RUNNING:
                 # After a canister upgrade, IC timers are lost but task status
                 # remains RUNNING. Reset to PENDING so it gets rescheduled.
@@ -303,14 +332,14 @@ class TaskManager:
                                 f"{task.step_to_execute}/{len(task.steps)}"
                             )
 
-                            callback_function = _create_timer_callback(step, task)
                             schedule.last_run_at = now
-                            step.timer_id = ic.set_timer(
-                                Duration(step.run_next_after), callback_function
-                            )
+                            _arm(task, step, step.run_next_after)
                             step.status = TaskStatus.RUNNING
                             task.status = TaskStatus.RUNNING
                             task.step_to_execute += 1
+                            # One timer per task, however many schedules
+                            # say it is due.
+                            break
                     except Exception as e:
                         logger.error(
                             f"Error scheduling task {task.name}: "

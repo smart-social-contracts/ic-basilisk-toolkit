@@ -22,6 +22,23 @@ NEVER_PROJECT = frozenset({"password", "secret", "private_key", "ciphertext"})
 _SCALARS = (str, bool, int)
 
 
+def cedar_quote(text: str) -> str:
+    """*text* as a Cedar string literal, quotes included: a backslash, a
+    double quote and control characters are escaped, so an id is always the
+    one id of the uid it is put in."""
+    out = []
+    for ch in str(text):
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append("\\u{%x}" % ord(ch))
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
 class Slicer:
     """Build the smallest Cedar entity store needed for one decision."""
 
@@ -37,8 +54,9 @@ class Slicer:
         self._cache: Dict[str, Any] = {}
 
     def uid(self, entity_type: str, entity_id: str) -> str:
-        """A Cedar entity uid as text, e.g. ``TodoApp::User::"alice"``."""
-        return f'{self.namespace}::{entity_type}::"{entity_id}"'
+        """A Cedar entity uid as text, e.g. ``TodoApp::User::"alice"``; the id
+        is escaped (see ``cedar_quote``)."""
+        return f"{self.namespace}::{entity_type}::{cedar_quote(entity_id)}"
 
     def uid_json(self, entity_type: str, entity_id: str) -> Dict[str, str]:
         """A Cedar entity uid as JSON, which is what the entity store expects."""

@@ -58,11 +58,10 @@ w.list_transfers("ckBTC", limit=20)
 ```
 ```python
 cs = CryptoService(vetkey_service)
-yield from cs.init_scope("my-scope")
-cs.grant_access("my-scope", target_principal)
+cs.grant_access("my-scope", target_principal, wrapped_dek_hex)  # wrapped client-side
 cs.create_group("team")
 cs.add_member("team", principal)
-cs.grant_group_access("my-scope", "team")
+cs.grant_group_access("my-scope", "team", wrapped_deks)  # {principal: wrapped hex}
 cs.revoke_access("my-scope", principal)
 ```
 </td></tr>
@@ -221,7 +220,7 @@ basilisk-toolkit exec --canister my_app 'print(ic.time())'
 <tr><td colspan="2">
 
 ```shell
-basilisk-toolkit sshd --canister my_app --network ic
+basilisk-toolkit sshd --canister my_app --network ic --authorized-keys ~/.ssh/authorized_keys
 sftp -P 2222 localhost
 ssh -p 2222 localhost
 ```
@@ -258,14 +257,15 @@ pip install ic-basilisk-toolkit[shell]
 ```
 basilisk-toolkit exec 'print("hello")'                    # Execute code on canister
 basilisk-toolkit shell --canister my_app --network ic      # Interactive shell
-basilisk-toolkit sshd --canister my_app --network ic       # SSH/SFTP server
+basilisk-toolkit sshd --canister my_app --network ic \
+    --authorized-keys ~/.ssh/authorized_keys               # SSH/SFTP server
 ```
 
 ## Schema Upgrade Checking & Data Browsing
 
 See [docs/SCHEMA_UPGRADE_CHECKING.md](docs/SCHEMA_UPGRADE_CHECKING.md) for the full guide on pre-deploy schema diffing, step-by-step migration examples, verbose mode, on-chain enforcement, and the read-only `__browse__` query API.
 
-> **Security note:** The `sshd` command starts a local development proxy that accepts any password. It is intended for local use only — do not expose it on a public network without adding proper authentication.
+> **sshd:** listens on 127.0.0.1 only and lets in only the keys of the file given with `--authorized-keys` (no passwords). Anyone with such a key acts on the canister with the identity sshd was started with. A session reaches the canister and nothing else on your machine: `!`, `%get`, `%put`, `%db export <Type> <file>`, `%db import` and `%vetkey encrypt`/`decrypt` are refused, and SFTP acts on the canister's files only. The host key is kept in `~/.config/ic-basilisk-toolkit/sshd_host_key` (mode 0600); check its fingerprint, which sshd prints, the first time you connect.
 
 ## Dependencies
 

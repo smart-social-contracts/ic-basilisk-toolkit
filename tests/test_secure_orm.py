@@ -54,6 +54,16 @@ class Post(SecureEntity):
 User.posts = OneToMany("Post", "user")
 
 
+class Comment(SecureEntity):
+    __owner_field__ = "author"
+
+    author = String(max_length=64)
+    post = ManyToOne("Post", "comments")
+
+
+Post.comments = OneToMany("Comment", "post")
+
+
 class FakeModule:
     """Stands in for _basilisk_cedar."""
 
@@ -701,3 +711,171 @@ class TestBasiliskSandboxFallback:
         _ensure_basilisk_sandbox()
 
         assert sys.modules["basilisk.sandbox"] is real
+
+
+class TestShellSandboxes:
+    """SecureORM.shell keeps at most MAX_SANDBOXES sandboxes, closes the one
+    used longest ago for a new one, closes one whose budget ran out, and has
+    none for the anonymous principal."""
+
+    @pytest.fixture
+    def sandbox(self, monkeypatch):
+        import types
+
+        import basilisk
+
+        state = {"spawned": [], "closed": [], "caller": "p0", "budget_out": False}
+
+        class BudgetExceeded(Exception):
+            pass
+
+        class FakeIc:
+            @staticmethod
+            def caller():
+                return state["caller"]
+
+        def spawn_sandboxed(source, content_hash, cap, handler, budget=0):
+            handle = len(state["spawned"]) + 1
+            state["spawned"].append((handle, cap["context_id"]))
+            return handle
+
+        def call_sandboxed(handle, name, kwargs):
+            if state["budget_out"]:
+                raise BudgetExceeded("instruction budget exhausted")
+            return f"ran in {handle}"
+
+        sb = types.ModuleType("_basilisk_sandbox")
+        sb.sha256 = lambda source: "hash"
+        sb.approve_hash = lambda h: None
+        sb.close_subinterpreter = lambda h: state["closed"].append(h)
+        helpers = types.ModuleType("basilisk.sandbox")
+        helpers.BudgetExceeded = BudgetExceeded
+        helpers.build_capability = lambda m, p, context_id="": {
+            "context_id": context_id
+        }
+        helpers.call_sandboxed = call_sandboxed
+        helpers.spawn_sandboxed = spawn_sandboxed
+        monkeypatch.setitem(sys.modules, "_basilisk_sandbox", sb)
+        monkeypatch.setitem(sys.modules, "basilisk.sandbox", helpers)
+        monkeypatch.setattr(basilisk, "ic", FakeIc, raising=False)
+        return state
+
+    def _call(self, orm, state, caller):
+        state["caller"] = caller
+        return orm.shell("1")
+
+    def test_anonymous_has_no_sandbox(self, fake_cedar, sandbox):
+        orm = _make_orm(fake_cedar)
+        out = self._call(orm, sandbox, "2vxsx-fae")
+        assert out.startswith("PermissionError") and "anonymous" in out
+        assert sandbox["spawned"] == []
+
+    def test_at_most_max_sandboxes_and_the_oldest_is_closed(self, fake_cedar, sandbox):
+        orm = _make_orm(fake_cedar)
+        n = orm.MAX_SANDBOXES
+        assert n == 7
+        for i in range(n):
+            self._call(orm, sandbox, f"p{i}")
+        # p0 used again: p1 is now the one used longest ago.
+        assert self._call(orm, sandbox, "p0") == "ran in 1"
+        assert self._call(orm, sandbox, "p7") == f"ran in {n + 1}"
+        assert sandbox["closed"] == [2]
+        assert len(orm._sandboxes) == n
+        assert "p1" not in orm._sandboxes and "p0" in orm._sandboxes
+        # p1 comes back with a new sandbox; p2 makes room.
+        assert self._call(orm, sandbox, "p1") == f"ran in {n + 2}"
+        assert sandbox["closed"] == [2, 3]
+
+    def test_a_principal_keeps_its_sandbox(self, fake_cedar, sandbox):
+        orm = _make_orm(fake_cedar)
+        assert self._call(orm, sandbox, "p0") == "ran in 1"
+        assert self._call(orm, sandbox, "p0") == "ran in 1"
+        assert [c for _, c in sandbox["spawned"]] == ["p0"]
+
+    def test_a_sandbox_out_of_budget_is_closed(self, fake_cedar, sandbox):
+        orm = _make_orm(fake_cedar)
+        self._call(orm, sandbox, "p0")
+        sandbox["budget_out"] = True
+        out = self._call(orm, sandbox, "p0")
+        assert out.startswith("BudgetExceeded") and "new session" in out
+        assert sandbox["closed"] == [1] and "p0" not in orm._sandboxes
+        sandbox["budget_out"] = False
+        assert self._call(orm, sandbox, "p0") == "ran in 2"
+
+
+class TestParentAndChildChecks:
+    """A child's create checks entity.update on every parent, whatever the
+    parent's owner field; a delete checks entity.delete on every child before
+    anything is deleted."""
+
+    def _record(self, orm, monkeypatch, deny=lambda action, rtype, rid: False):
+        seen = []
+
+        def is_authorized(
+            principal_id,
+            action,
+            resource_type="",
+            resource_id="",
+            resource_row=None,
+            entities=None,
+            context=None,
+        ):
+            seen.append((action, resource_type, resource_id))
+            return not deny(action, resource_type, resource_id)
+
+        monkeypatch.setattr(orm.engine, "is_authorized", is_authorized)
+        return seen
+
+    def test_parent_with_a_relation_owner_is_checked(self, fake_cedar, monkeypatch):
+        alice = User(id="alice")
+        bob = User(id="bob")
+        orm = setup_secure_orm(
+            [Post, Comment], "TodoApp", principal_type="User", principal_entity=User
+        )
+        post = orm.handle_rpc(bob._id, "post.create", {"title": "Bob's"})
+        seen = self._record(
+            orm, monkeypatch, deny=lambda a, t, i: a == "entity.update" and t == "Post"
+        )
+        with pytest.raises(PermissionError, match="denied"):
+            orm.handle_rpc(alice._id, "comment.create", {"post_id": post["id"]})
+        assert ("entity.update", "Post", post["id"]) in seen
+        assert Comment.count() == 0
+
+    def test_own_principal_row_is_not_checked(self, fake_cedar, monkeypatch):
+        alice = User(id="alice")
+        orm = setup_secure_orm(
+            [Post], "TodoApp", principal_type="User", principal_entity=User
+        )
+        seen = self._record(orm, monkeypatch)
+        orm.handle_rpc(alice._id, "post.create", {"title": "Mine"})
+        assert [s for s in seen if s[0] == "entity.update"] == []
+
+    def test_child_delete_is_checked_first(self, fake_cedar, monkeypatch):
+        orm = _make_orm(fake_cedar)
+        lst = orm.handle_rpc("alice", "todo_list.create", {"title": "L"})
+        items = [
+            orm.handle_rpc(
+                "alice", "todo_item.create", {"title": t, "todo_list_id": lst["id"]}
+            )["id"]
+            for t in ("a", "b")
+        ]
+        seen = self._record(
+            orm,
+            monkeypatch,
+            deny=lambda a, t, i: a == "entity.delete" and i == items[1],
+        )
+        with pytest.raises(PermissionError, match="denied"):
+            orm.handle_rpc("alice", "todo_list.delete", {"id": lst["id"]})
+        assert TodoList.load(lst["id"]) is not None
+        assert all(TodoItem.load(i) is not None for i in items)
+        assert ("entity.delete", "TodoItem", items[0]) in seen
+
+    def test_delete_with_children_allowed(self, fake_cedar):
+        orm = _make_orm(fake_cedar)
+        lst = orm.handle_rpc("alice", "todo_list.create", {"title": "L"})
+        item = orm.handle_rpc(
+            "alice", "todo_item.create", {"title": "a", "todo_list_id": lst["id"]}
+        )
+        orm.handle_rpc("alice", "todo_list.delete", {"id": lst["id"]})
+        assert TodoList.load(lst["id"]) is None
+        assert TodoItem.load(item["id"]) is None

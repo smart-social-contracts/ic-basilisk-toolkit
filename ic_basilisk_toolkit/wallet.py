@@ -20,6 +20,11 @@ async generators that must be driven with ``yield``::
     # In an @update endpoint:
     balance = yield wallet.balance_of("ckBTC")
     result = yield wallet.transfer("ckBTC", to_principal, 1000)
+
+A call that fails never reads as an amount of 0 or as a transfer that was
+made: ``transfer`` returns ``{"err": ...}`` for anything but the ledger's
+Ok and records nothing then; ``balance_of`` and ``fee`` give the last known
+value, marked as such (see ``LastKnown``).
 """
 
 import traceback
@@ -40,6 +45,38 @@ logger = get_logger("ic_basilisk_toolkit.wallet")
 
 # Re-export from standalone module (no canister-side dependencies)
 from .tokens import WELL_KNOWN_TOKENS  # noqa: F401
+
+# Counts the default memos this module made, so that two transfers made at the
+# same ic.time() (the same round) get different memos. It starts at 0 again
+# after an upgrade, when the time has moved on.
+_memo_count = 0
+
+
+def _default_memo(created_at_time):
+    """created_at_time as 8 bytes, then a 4-byte count: 12 bytes, unique per
+    call in this canister."""
+    global _memo_count
+    count = _memo_count
+    _memo_count = (_memo_count + 1) % (1 << 32)
+    return int(created_at_time).to_bytes(8, "big") + count.to_bytes(4, "big")
+
+
+class LastKnown(int):
+    """An amount the ledger could not be asked for, so the last one known.
+
+    It is an ``int`` (the last value the wallet had), with ``stale = True``
+    and ``error`` saying why the ledger's answer is missing. A fresh answer
+    is a plain ``int``; test with ``getattr(value, "stale", False)``.
+    """
+
+    stale = True
+
+    def __new__(cls, value, error):
+        obj = super().__new__(cls, value)
+        obj.error = error
+        return obj
+
+    # str() and repr() stay int's: JSON encoders write str(value) for ints.
 
 
 class Wallet:
@@ -381,7 +418,10 @@ class Wallet:
             subaccount: Optional 32-byte subaccount (bytes). Defaults to None.
 
         Returns:
-            Generator that yields an inter-canister call and returns the balance as int.
+            Generator that yields an inter-canister call and returns the
+            balance as int. When the call fails, the cached balance stays as
+            it was and the last known balance is returned as a ``LastKnown``
+            (``stale`` True, ``error`` set), or None when none is known.
         """
         return self._balance_of(token_name, principal, subaccount)
 
@@ -396,11 +436,16 @@ class Wallet:
             Account(owner=Principal.from_str(principal), subaccount=subaccount)
         )
 
-        balance = self._extract_ok_value(balance_result)
-        balance_int = self._to_int(balance)
+        balance_int, error = self._call_int(balance_result)
+        if error is not None:
+            message = f"{token_name} balance not read from the ledger: {error}"
+            logger.error(message)
+            last = self._last_known_balance(token, principal, subaccount)
+            return None if last is None else LastKnown(last, message)
 
-        # Update cached balance
-        self._update_cached_balance(token, principal, balance_int)
+        # Only the default account has a cached balance
+        if subaccount is None:
+            self._update_cached_balance(token, principal, balance_int)
 
         logger.info(f"balance_of({token_name}, {principal}) = {balance_int}")
         return balance_int
@@ -418,7 +463,8 @@ class Wallet:
             fee = yield wallet.fee("ckBTC")
 
         Returns:
-            Generator that yields an inter-canister call and returns the fee as int.
+            Generator that yields an inter-canister call and returns the fee as
+            int; when the call fails, the registered fee as a ``LastKnown``.
         """
         return self._fee(token_name)
 
@@ -427,7 +473,11 @@ class Wallet:
         ledger = ICRCLedger(Principal.from_str(token.ledger))
 
         fee_result = yield ledger.icrc1_fee()
-        fee_int = self._to_int(self._extract_ok_value(fee_result))
+        fee_int, error = self._call_int(fee_result)
+        if error is not None:
+            message = f"{token_name} fee not read from the ledger: {error}"
+            logger.error(message)
+            return LastKnown(token.fee, message)
 
         logger.info(f"fee({token_name}) = {fee_int}")
         return fee_int
@@ -444,6 +494,7 @@ class Wallet:
         from_subaccount=None,
         to_subaccount=None,
         memo=None,
+        created_at_time=None,
     ):
         """
         Perform an ICRC-1 transfer (async).
@@ -458,11 +509,25 @@ class Wallet:
             amount: Amount in smallest units (e.g. satoshis for ckBTC)
             from_subaccount: Optional source subaccount bytes
             to_subaccount: Optional destination subaccount bytes
-            memo: Optional memo bytes
+            memo: Optional memo bytes (default: created_at_time as 8 bytes and
+                a 4-byte count, so two calls never share a memo)
+            created_at_time: Optional time in nanoseconds (default: now). For
+                24 hours the ledger refuses a second transfer with the same
+                arguments, created_at_time and memo as a Duplicate (later as
+                TooOld), so sending a transfer again with the values a failed
+                attempt returned cannot pay twice.
 
         Returns:
-            Generator yielding inter-canister call. Returns dict:
-            ``{"ok": tx_id}`` on success or ``{"err": error_dict}`` on failure.
+            Generator yielding inter-canister call. Returns a dict with
+            ``created_at_time`` and ``memo`` (hex) as sent, and:
+
+            - ``{"ok": tx_id}`` when the ledger answered Ok; only then is a
+              WalletTransfer recorded;
+            - ``{"err": error_dict}`` when the ledger answered Err (such as
+              InsufficientFunds or Duplicate), with ``rejected`` False;
+            - ``{"err": message}`` when the call was rejected or the answer
+              could not be read, with ``rejected`` True or False and
+              ``outcome_unknown`` True: the transfer may have been made.
         """
         return self._transfer(
             token_name,
@@ -471,6 +536,7 @@ class Wallet:
             from_subaccount,
             to_subaccount,
             memo,
+            created_at_time,
         )
 
     def _transfer(
@@ -481,6 +547,7 @@ class Wallet:
         from_subaccount=None,
         to_subaccount=None,
         memo=None,
+        created_at_time=None,
     ) -> Async[dict]:
         if Wallet._pre_transfer_hook is not None:
             hook_result = Wallet._pre_transfer_hook(
@@ -497,6 +564,12 @@ class Wallet:
         token = self._require_token(token_name)
         ledger = ICRCLedger(Principal.from_str(token.ledger))
 
+        if created_at_time is None:
+            created_at_time = ic.time()
+        if memo is None:
+            memo = _default_memo(created_at_time)
+        sent = {"created_at_time": created_at_time, "memo": bytes(memo).hex()}
+
         to_account = Account(
             owner=Principal.from_str(to_principal),
             subaccount=to_subaccount,
@@ -506,48 +579,45 @@ class Wallet:
             fee=None,
             memo=memo,
             from_subaccount=from_subaccount,
-            created_at_time=None,
+            created_at_time=created_at_time,
             amount=amount,
         )
 
-        logger.info(f"transfer({token_name}, to={to_principal}, amount={amount})")
+        logger.info(
+            f"transfer({token_name}, to={to_principal}, amount={amount}, "
+            f"created_at_time={created_at_time}, memo={sent['memo']})"
+        )
 
         transfer_result = yield ledger.icrc1_transfer(args)
 
-        raw = self._extract_ok_value(transfer_result)
+        replied, value = self._call_outcome(transfer_result)
+        if not replied:
+            message = self._outcome_unknown(
+                token_name, f"the ledger call was rejected: {value}", sent
+            )
+            return {"err": message, "rejected": True, "outcome_unknown": True, **sent}
 
-        # Check for Ok/Err variant
-        if isinstance(raw, dict):
-            if "Ok" in raw:
-                tx_id = raw["Ok"]
-                self._record_transfer(
-                    token,
-                    str(tx_id),
-                    "transfer",
-                    ic.id().to_str(),
-                    to_principal,
-                    amount,
-                    token.fee,
-                )
-                logger.info(f"Transfer succeeded: tx_id={tx_id}")
-                return {"ok": tx_id}
-            elif "Err" in raw:
-                logger.error(f"Transfer failed: {raw['Err']}")
-                return {"err": raw["Err"]}
+        if isinstance(value, dict) and "Ok" in value:
+            tx_id = value["Ok"]
+            self._record_transfer(
+                token,
+                str(tx_id),
+                "transfer",
+                ic.id().to_str(),
+                to_principal,
+                amount,
+                token.fee,
+            )
+            logger.info(f"Transfer succeeded: tx_id={tx_id}")
+            return {"ok": tx_id, **sent}
+        if isinstance(value, dict) and "Err" in value:
+            logger.error(f"Transfer failed: {value['Err']}")
+            return {"err": value["Err"], "rejected": False, **sent}
 
-        # Fallback: treat as tx_id directly
-        tx_id = self._to_int(raw)
-        self._record_transfer(
-            token,
-            str(tx_id),
-            "transfer",
-            ic.id().to_str(),
-            to_principal,
-            amount,
-            token.fee,
+        message = self._outcome_unknown(
+            token_name, f"the ledger's answer could not be read: {value!r}", sent
         )
-        logger.info(f"Transfer succeeded: tx_id={tx_id}")
-        return {"ok": tx_id}
+        return {"err": message, "rejected": False, "outcome_unknown": True, **sent}
 
     # ------------------------------------------------------------------
     # Async: refresh transactions from indexer
@@ -572,7 +642,12 @@ class Wallet:
 
         Returns:
             Generator yielding inter-canister call. Returns dict:
-            ``{"new_txs": int, "balance": int}``
+            ``{"new_txs": int, "balance": int, "aggregate_balance": int,
+            "subaccounts": [...], "errors": [str]}``. A balance the ledger
+            did not give stays as it was and is reported in ``errors``, as is
+            an indexer sync that failed (the balance read is kept then);
+            ``balance`` is then the last known one (None if none is known),
+            and ``aggregate_balance`` leaves out balances that are not known.
         """
         return self._refresh(token_name, max_results, subaccount)
 
@@ -591,6 +666,7 @@ class Wallet:
         )
         total_new = default_result["new_txs"]
         default_balance = default_result["balance"]
+        errors = list(default_result["errors"])
 
         # --- 2. Refresh all registered subaccounts -----------------------
         sub_results = []
@@ -604,8 +680,11 @@ class Wallet:
                         canister_principal,
                         sub_bytes,
                         max_results,
+                        last_known=sub_entity.balance,
                     )
-                    sub_entity.balance = sub_res["balance"]
+                    if sub_res["balance_known"]:
+                        sub_entity.balance = sub_res["balance"]
+                    errors.extend(f"{sub_entity.label}: {e}" for e in sub_res["errors"])
                     total_new += sub_res["new_txs"]
                     sub_results.append(
                         {
@@ -619,8 +698,13 @@ class Wallet:
                     logger.error(
                         f"Subaccount refresh failed for {token_name}/{sub_entity.label}: {e}"
                     )
+                    errors.append(f"{sub_entity.label}: {e}")
 
-        aggregate_balance = default_balance + sum(s["balance"] for s in sub_results)
+        aggregate_balance = sum(
+            b
+            for b in [default_balance] + [s["balance"] for s in sub_results]
+            if b is not None
+        )
 
         logger.info(
             f"refresh({token_name}): {total_new} new txs, "
@@ -632,6 +716,7 @@ class Wallet:
             "balance": default_balance,
             "aggregate_balance": aggregate_balance,
             "subaccounts": sub_results,
+            "errors": errors,
         }
 
     def _refresh_account(
@@ -641,9 +726,15 @@ class Wallet:
         canister_principal,
         subaccount,
         max_results,
+        last_known=None,
     ) -> Async[dict]:
-        """Refresh balance + transactions for a single account (default or subaccount)."""
+        """Refresh balance + transactions for a single account (default or
+        subaccount). A balance the ledger does not give leaves the cached one
+        as it was; the result then carries the last known balance (None if
+        none is known) and the reason in ``errors``."""
         token_name = token.name
+        errors = []
+        balance_known = True
 
         # --- Query the ledger for the authoritative balance ---
         balance_result = yield ledger.icrc1_balance_of(
@@ -652,17 +743,20 @@ class Wallet:
                 subaccount=subaccount,
             )
         )
-        balance_raw = self._extract_ok_value(balance_result)
-        if isinstance(balance_raw, dict) and "_call_error" in balance_raw:
-            logger.error(
-                f"Ledger balance query failed for {token_name}: {balance_raw['_call_error']}"
-            )
-            balance = 0
-        else:
-            balance = self._to_int(balance_raw)
-
-        # For default account, update the WalletBalance cache
-        if subaccount is None:
+        balance, error = self._call_int(balance_result)
+        if error is not None:
+            message = f"balance not read from the ledger, last known kept: {error}"
+            logger.error(f"{token_name}: {message}")
+            errors.append(message)
+            balance_known = False
+            if subaccount is None:
+                balance = self._last_known_balance(
+                    token, canister_principal, subaccount
+                )
+            else:
+                balance = last_known
+        elif subaccount is None:
+            # For default account, update the WalletBalance cache
             self._update_cached_balance(token, canister_principal, balance)
 
         # --- Best-effort: sync transactions from the indexer ---
@@ -671,16 +765,24 @@ class Wallet:
             pass  # No indexer — balance-only
         else:
             try:
-                new_count = yield from self._sync_indexer_txs(
+                new_count, sync_error = yield from self._sync_indexer_txs(
                     token,
                     canister_principal,
                     subaccount,
                     max_results,
                 )
+                if sync_error:
+                    errors.append(f"indexer sync failed: {sync_error}")
             except Exception as e:
                 logger.error(f"Indexer sync failed for {token_name}: {e}")
+                errors.append(f"indexer sync failed: {e}")
 
-        return {"new_txs": new_count, "balance": balance}
+        return {
+            "new_txs": new_count,
+            "balance": balance,
+            "balance_known": balance_known,
+            "errors": errors,
+        }
 
     def _sync_indexer_txs(
         self,
@@ -688,8 +790,10 @@ class Wallet:
         canister_principal,
         subaccount,
         max_results,
-    ) -> Async[int]:
-        """Fetch transactions from the indexer for a single account. Returns new tx count."""
+    ) -> Async[tuple]:
+        """Fetch transactions from the indexer for a single account. Returns
+        ``(new tx count, None)``, or ``(0, reason)`` when the indexer gave no
+        transactions."""
         indexer = ICRCIndexer(Principal.from_str(token.indexer))
         request = GetAccountTransactionsRequest(
             account=Account(
@@ -704,17 +808,21 @@ class Wallet:
         raw = self._extract_ok_value(result)
 
         data = None
+        error = None
         if isinstance(raw, dict) and "_call_error" in raw:
-            logger.error(f"Indexer call failed for {token.name}: {raw['_call_error']}")
+            error = f"call rejected: {raw['_call_error']}"
         elif isinstance(raw, dict) and "Ok" in raw:
             data = raw["Ok"]
+        elif isinstance(raw, dict) and "Err" in raw:
+            error = f"the indexer answered Err: {raw['Err']}"
         elif isinstance(raw, dict) and "transactions" in raw:
             data = raw
         else:
-            logger.warning(f"Unexpected indexer response for {token.name}: {type(raw)}")
+            error = f"unexpected answer: {type(raw).__name__}"
 
         if data is None:
-            return 0
+            logger.error(f"Indexer sync failed for {token.name}: {error}")
+            return 0, error
 
         transactions = data.get("transactions", [])
 
@@ -725,39 +833,24 @@ class Wallet:
         new_count = 0
         for tx_record in transactions:
             tx_id = str(tx_record.get("id", ""))
-            if tx_id in existing_tx_ids:
+            if not tx_id or tx_id in existing_tx_ids:
                 continue
-
-            tx = tx_record.get("transaction", {})
-            kind = tx.get("kind", "unknown")
-            timestamp = self._to_int(tx.get("timestamp", 0))
-
-            principal_from = ""
-            principal_to = ""
-            amount = 0
-            fee = 0
-
-            if kind == "transfer" and tx.get("transfer"):
-                t = self._unwrap_opt(tx["transfer"])
-                principal_from = self._extract_principal(
-                    t.get("from_") or t.get("from", {})
+            try:
+                (
+                    kind,
+                    principal_from,
+                    principal_to,
+                    amount,
+                    fee,
+                    timestamp,
+                ) = self._read_indexer_tx(tx_record.get("transaction", {}))
+            except (TypeError, ValueError, AttributeError) as e:
+                # Left for the next refresh rather than recorded as 0.
+                logger.error(
+                    f"Indexer record {tx_id} for {token.name} not recorded, "
+                    f"it could not be read: {e}"
                 )
-                principal_to = self._extract_principal(t.get("to", {}))
-                amount = self._to_int(t.get("amount", 0))
-                raw_fee = self._unwrap_opt(t.get("fee", 0))
-                fee = self._to_int(raw_fee) if raw_fee else 0
-            elif kind == "mint" and tx.get("mint"):
-                m = self._unwrap_opt(tx["mint"])
-                principal_from = "minting_account"
-                principal_to = self._extract_principal(m.get("to", {}))
-                amount = self._to_int(m.get("amount", 0))
-            elif kind == "burn" and tx.get("burn"):
-                b = self._unwrap_opt(tx["burn"])
-                principal_from = self._extract_principal(
-                    b.get("from_") or b.get("from", {})
-                )
-                principal_to = "burn"
-                amount = self._to_int(b.get("amount", 0))
+                continue
 
             self._record_transfer(
                 token,
@@ -771,11 +864,74 @@ class Wallet:
             )
             new_count += 1
 
-        return new_count
+        return new_count, None
+
+    def _read_indexer_tx(self, tx):
+        """(kind, from, to, amount, fee, timestamp) of an indexer record;
+        ValueError when an amount or the time cannot be read."""
+        kind = tx.get("kind", "unknown")
+        timestamp = self._to_int(tx.get("timestamp"))
+
+        principal_from = ""
+        principal_to = ""
+        amount = 0
+        fee = 0
+
+        if kind == "transfer" and tx.get("transfer"):
+            t = self._unwrap_opt(tx["transfer"])
+            principal_from = self._extract_principal(
+                t.get("from_") or t.get("from", {})
+            )
+            principal_to = self._extract_principal(t.get("to", {}))
+            amount = self._to_int(t.get("amount"))
+            raw_fee = self._unwrap_opt(t.get("fee"))
+            fee = 0 if raw_fee is None else self._to_int(raw_fee)
+        elif kind == "mint" and tx.get("mint"):
+            m = self._unwrap_opt(tx["mint"])
+            principal_from = "minting_account"
+            principal_to = self._extract_principal(m.get("to", {}))
+            amount = self._to_int(m.get("amount"))
+        elif kind == "burn" and tx.get("burn"):
+            b = self._unwrap_opt(tx["burn"])
+            principal_from = self._extract_principal(
+                b.get("from_") or b.get("from", {})
+            )
+            principal_to = "burn"
+            amount = self._to_int(b.get("amount"))
+        return kind, principal_from, principal_to, amount, fee, timestamp
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _last_known_balance(self, token, principal, subaccount=None):
+        """The cached balance of the default account, or of a registered
+        subaccount; None when none is known."""
+        if subaccount is None:
+            for bal in token.balances:
+                if bal.principal == principal:
+                    return bal.amount
+            return None
+        if principal != ic.id().to_str():
+            return None
+        wanted = bytes(subaccount).hex()
+        for sub in token.subaccounts:
+            if sub.subaccount_hex == wanted:
+                return sub.balance
+        return None
+
+    @staticmethod
+    def _outcome_unknown(token_name, reason, sent):
+        """The message for a transfer whose outcome is not known."""
+        message = (
+            f"{token_name} transfer: {reason}. The transfer may have been made: "
+            f"look for created_at_time {sent['created_at_time']} and memo "
+            f"{sent['memo']} in the ledger's history before sending it again, "
+            "or send it again with the same created_at_time and memo, which the "
+            "ledger refuses as a Duplicate if it was made."
+        )
+        logger.error(message)
+        return message
 
     def _require_token(self, name):
         """Get a token by name or raise ValueError."""
@@ -832,31 +988,56 @@ class Wallet:
         can check without exceptions (needed because the Rust shim doesn't
         propagate exceptions from nested generators back to Python try/except).
         """
+        replied, value = Wallet._call_outcome(result)
+        return value if replied else {"_call_error": value}
+
+    @staticmethod
+    def _call_outcome(result):
+        """``(True, value)`` for a call the callee answered, ``(False,
+        reason)`` for one that was rejected or gave nothing."""
         # Attribute-style CallResult (from Rust shim)
         if hasattr(result, "Ok"):
             if result.Ok is not None:
-                return result.Ok
-            if hasattr(result, "Err") and result.Err is not None:
-                return {"_call_error": str(result.Err)}
+                return True, result.Ok
+            err = getattr(result, "Err", None)
+            return False, str(err) if err is not None else "no answer"
         # Dict-style result
         if isinstance(result, dict):
             if "Ok" in result:
-                return result["Ok"]
+                return True, result["Ok"]
             if "Err" in result:
-                return {"_call_error": str(result["Err"])}
-        return result
+                return False, str(result["Err"])
+        if result is None:
+            return False, "no answer"
+        return True, result
+
+    @staticmethod
+    def _call_int(result):
+        """``(amount, None)`` for a call that answered with a number,
+        ``(None, reason)`` otherwise."""
+        replied, value = Wallet._call_outcome(result)
+        if not replied:
+            return None, f"call rejected: {value}"
+        try:
+            return Wallet._to_int(value), None
+        except (TypeError, ValueError):
+            return None, f"answer is not a number: {value!r}"
 
     @staticmethod
     def _to_int(value):
-        """Convert a value to int, handling string representations."""
+        """Convert a value to int, handling string representations such as
+        "1_000". Raises ValueError for anything that is not a whole number:
+        a value that cannot be read never becomes 0."""
+        if isinstance(value, bool):
+            raise ValueError(f"not an amount: {value!r}")
         if isinstance(value, int):
             return value
         if isinstance(value, str):
-            return int(value.replace("_", ""))
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return 0
+            text = value.strip().replace("_", "")
+            if text.isdigit():
+                return int(text)
+            raise ValueError(f"not an amount: {value!r}")
+        raise ValueError(f"not an amount: {value!r}")
 
     @staticmethod
     def _unwrap_opt(value):

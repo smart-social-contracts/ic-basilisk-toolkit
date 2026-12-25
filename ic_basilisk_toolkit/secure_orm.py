@@ -512,8 +512,16 @@ def setup_secure_orm(
     )
 
 
+_ANONYMOUS = "2vxsx-fae"
+
+
 class SecureORM:
     """Host-side secure ORM: Cedar checks, RPC dispatch, sandboxed REPL."""
+
+    # REPL sandboxes kept at once. _basilisk_sandbox holds at most 8 in a
+    # canister; one stays free for other code. When all are taken, the one
+    # used longest ago is closed (its session starts again on its next call).
+    MAX_SANDBOXES = 7
 
     def __init__(
         self,
@@ -714,22 +722,21 @@ class SecureORM:
                 raise RpcError(f"{self.engine.principal_type} {principal_id} not found")
             relation_kwargs[owner_field] = principal_row
 
-        # Creating a child row mutates the parent's content, so every resolved
-        # ManyToOne parent with an owner field must pass an update check —
-        # otherwise anyone could attach rows to another user's entities.
-        for parent_row in relation_kwargs.values():
+        # Creating a child row changes its parent, so every resolved ManyToOne
+        # parent passes an update check, whatever its owner field is. The one
+        # left out is the principal's own row, which the ORM set as owner.
+        for rel_name, parent_row in relation_kwargs.items():
+            if force_owner_relation and rel_name == owner_field:
+                continue
             parent_cls = type(parent_row)
-            parent_fields = self._schema.get(parent_cls.__name__, {}).get("fields", {})
-            parent_owner = getattr(parent_cls, "__owner_field__", "owner")
-            if parent_owner in parent_fields:
-                self.engine.check(
-                    principal_id,
-                    "entity.update",
-                    parent_cls.__name__,
-                    parent_row._id,
-                    parent_row,
-                    context=self._shell_context,
-                )
+            self.engine.check(
+                principal_id,
+                "entity.update",
+                parent_cls.__name__,
+                parent_row._id,
+                parent_row,
+                context=self._shell_context,
+            )
         scalar_kwargs = {
             k: v
             for k, v in kwargs.items()
@@ -878,18 +885,28 @@ class SecureORM:
             row,
             context=self._shell_context,
         )
-        # Cascade to OneToMany children: they are owned through this row, so the
-        # check above already covers them.
+        # Cascade to OneToMany children. Each child passes its own delete
+        # check first; one refused, nothing is deleted.
         descriptor = self._schema.get(cls.__name__, {})
+        children: List[Entity] = []
         for rel_name, rel_desc in descriptor.get("relationships", {}).items():
             if rel_desc.get("type") != "OneToMany":
                 continue
             try:
-                children = list(getattr(row, rel_name) or [])
+                children.extend(list(getattr(row, rel_name) or []))
             except Exception:
                 continue
-            for child in children:
-                child.delete()
+        for child in children:
+            self.engine.check(
+                principal_id,
+                "entity.delete",
+                type(child).__name__,
+                child._id,
+                child,
+                context=self._shell_context,
+            )
+        for child in children:
+            child.delete()
         row.delete()
         return {"deleted": row_id}
 
@@ -939,8 +956,24 @@ class SecureORM:
             return self._delete(cls, principal_id, kwargs or {})
         raise RpcError(f"unknown action {action!r}")
 
+    def _close_sandbox(self, principal_id: str) -> None:
+        handle = self._sandboxes.pop(principal_id, None)
+        if handle is None:
+            return
+        try:
+            import _basilisk_sandbox as sb
+
+            sb.close_subinterpreter(handle)
+        except Exception:
+            pass
+
     def shell(self, code: str) -> str:
-        """Run *code* in a per-principal sandbox; mutations go through handle_rpc."""
+        """Run *code* in a per-principal sandbox; mutations go through handle_rpc.
+
+        Each principal has a sandbox of its own, at most ``MAX_SANDBOXES`` at
+        once (the one used longest ago is closed for a new one); the
+        anonymous principal has none. A sandbox whose budget ran out is
+        closed, so the next call starts a new one."""
         try:
             import _basilisk_sandbox as sb
         except ImportError as exc:
@@ -959,6 +992,11 @@ class SecureORM:
             raise RuntimeError("basilisk sandbox helpers are not available") from exc
 
         principal_id = str(ic.caller())
+        if principal_id == _ANONYMOUS:
+            return (
+                "PermissionError: the anonymous principal has no sandbox; "
+                "call with an identity\n"
+            )
 
         if not self._sandbox_hash:
             self._sandbox_hash = sb.sha256(self._stub_source)
@@ -979,21 +1017,30 @@ class SecureORM:
             except RpcError as exc:
                 raise RuntimeError(str(exc)) from exc
 
-        handle = self._sandboxes.get(principal_id)
+        # Kept in order of use: the first is the one used longest ago.
+        handle = self._sandboxes.pop(principal_id, None)
         if handle is None:
-            handle = spawn_sandboxed(
-                self._stub_source,
-                self._sandbox_hash,
-                cap,
-                handler,
-                budget=self._budget,
-            )
-            self._sandboxes[principal_id] = handle
+            while len(self._sandboxes) >= self.MAX_SANDBOXES:
+                self._close_sandbox(next(iter(self._sandboxes)))
+            try:
+                handle = spawn_sandboxed(
+                    self._stub_source,
+                    self._sandbox_hash,
+                    cap,
+                    handler,
+                    budget=self._budget,
+                )
+            except BudgetExceeded as exc:
+                return f"BudgetExceeded: {exc}\n"
+            except RuntimeError as exc:
+                return _format_sandbox_error(str(exc)) + "\n"
+        self._sandboxes[principal_id] = handle
 
         try:
             result = call_sandboxed(handle, "eval_repl", {"code": code})
         except BudgetExceeded as exc:
-            return f"BudgetExceeded: {exc}\n"
+            self._close_sandbox(principal_id)
+            return f"BudgetExceeded: {exc} (the next call starts a new session)\n"
         except (RuntimeError, PermissionError) as exc:
             return _format_sandbox_error(str(exc)) + "\n"
 

@@ -12,7 +12,7 @@ except ImportError:  # pragma: no cover
         """Placeholder so callers can catch one exception type either way."""
 
 
-from ic_basilisk_toolkit.cedar_slicing import Slicer
+from ic_basilisk_toolkit.cedar_slicing import Slicer, cedar_quote
 
 
 def _log(message: str) -> None:
@@ -183,7 +183,7 @@ class CedarEngine:
         try:
             return _cedar.is_authorized(
                 self.slicer.uid(self.principal_type, principal_id),
-                f'{self.namespace}::Action::"{action}"',
+                f"{self.namespace}::Action::{cedar_quote(action)}",
                 resource,
                 entities,
                 merged,

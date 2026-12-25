@@ -338,6 +338,63 @@ _VERBOSE = False
 # --raw / %raw: print exact canister strings (skip local JSON pretty-print)
 _RAW_OUTPUT = False
 
+# --no-local: set in every shell basilisk sshd starts. Such a session reaches
+# its canister and nothing else on this machine. Every place in this module
+# that opens a local path or starts a process from what a session typed goes
+# through _local(), which refuses then. The icp calls the shell makes to reach
+# the canister keep the canister, network and identity given on the command
+# line; no command changes them.
+_NO_LOCAL = False
+
+
+class LocalAccessRefused(Exception):
+    """Raised by _local() in a session basilisk sshd started."""
+
+
+def _local(what: str) -> None:
+    """The one check in front of local files and processes: refuses in a
+    session basilisk sshd started (--no-local), passes otherwise."""
+    if _NO_LOCAL:
+        raise LocalAccessRefused(
+            f"[refused] {what}: a session basilisk sshd started reaches its "
+            "canister only, not the machine sshd runs on"
+        )
+
+
+def _local_open(path: str, mode: str = "r", what: str = "", private: bool = False):
+    """open() for a local path a session named. ``private``: a file written
+    has mode 0600, also one that was there before (one that belongs to
+    someone else is refused), and a symbolic link in its place is refused."""
+    _local(what or f"opening the local file {path}")
+    if private and "w" in mode:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            os.close(fd)
+            raise
+        return os.fdopen(fd, mode)
+    return open(path, mode)
+
+
+def _local_makedirs(path: str, what: str = "") -> None:
+    """os.makedirs() for a local folder a session named."""
+    _local(what or f"making the local folder {path}")
+    os.makedirs(path, exist_ok=True)
+
+
+def _local_system(command: str) -> int:
+    """`!command`: runs a local shell command."""
+    _local("`!` (a command on this machine)")
+    return os.system(command)
+
+
+def _local_run(argv: list, what: str = "", **kwargs):
+    """subprocess.run() of a local program a session's input reaches."""
+    _local(what or f"running {argv[0]} on this machine")
+    return subprocess.run(argv, **kwargs)
+
 
 def _net_flags(canister: str, network: str = None) -> list[str]:
     """icp network selection: principals use -n <network>, names use -e <env>."""
@@ -365,6 +422,10 @@ def _run_icp_with_retries(
     timeout_s: int,
     attempts: int = 5,
 ) -> subprocess.CompletedProcess:
+    """Run an icp call; a query is tried again after a timeout or a transient
+    error, an update call is sent once: sent again, it could run twice."""
+    if "--query" not in cmd:
+        attempts = 1
     last: subprocess.CompletedProcess | None = None
     for attempt in range(attempts):
         try:
@@ -385,6 +446,20 @@ def _run_icp_with_retries(
         _time.sleep(min(2**attempt, 8))
 
     return last  # type: ignore[return-value]
+
+
+_UPDATE_MAY_HAVE_RUN = (
+    "It was an update call, sent once: it may have run on the canister. "
+    "Check its effect before sending it again."
+)
+
+
+def _update_failed(message: str, stderr: str = "") -> str:
+    """The error of an update call, with a warning when it may have run
+    (a timeout or an error on the way, not a reply from the canister)."""
+    if stderr and not _is_transient_icp_error(stderr):
+        return message
+    return f"{message}\n{_UPDATE_MAY_HAVE_RUN}"
 
 
 def canister_query(method: str, arg: str, canister: str, network: str = None) -> str:
@@ -412,10 +487,12 @@ def canister_exec(code: str, canister: str, network: str = None) -> str:
     try:
         r = _run_icp_with_retries(cmd, timeout_s=120)
         if r.returncode != 0:
-            return _format_exec_error(r.stderr.strip() or r.stdout.strip())
+            return _update_failed(
+                _format_exec_error(r.stderr.strip() or r.stdout.strip()), r.stderr
+            )
         return _parse_candid(r.stdout)
     except subprocess.TimeoutExpired:
-        return "[error] canister call timed out (120s)"
+        return _update_failed("[error] canister call timed out (120s)")
     except FileNotFoundError:
         return "[error] icp not found — install icp-cli"
 
@@ -909,6 +986,8 @@ def _handle_db(args: str, canister: str, network: str) -> str:
             export_parts = [rest, rest2]
         entity_type = export_parts[0]
         out_file = export_parts[1] if len(export_parts) > 1 else None
+        if out_file:
+            _local("%db export to a local file")
 
         result = canister_exec(_db_export_code(entity_type), canister, network)
         if result is None:
@@ -924,8 +1003,8 @@ def _handle_db(args: str, canister: str, network: str) -> str:
                 records = json.loads(payload)
 
                 if out_file:
-                    os.makedirs(os.path.dirname(out_file) or ".", exist_ok=True)
-                    with open(out_file, "w") as f:
+                    _local_makedirs(os.path.dirname(out_file) or ".")
+                    with _local_open(out_file, "w") as f:
                         json.dump(records, f, indent=2, default=str)
                     return (
                         f"Exported {len(records)} {entity_type} entities -> {out_file}"
@@ -944,7 +1023,7 @@ def _handle_db(args: str, canister: str, network: str) -> str:
             import_file = rest  # first arg is the file
 
         try:
-            with open(import_file, "r") as f:
+            with _local_open(import_file, "r", "%db import from a local file") as f:
                 data = f.read()
         except FileNotFoundError:
             return f"[error] file not found: {import_file}"
@@ -1976,6 +2055,103 @@ def _candid_subaccount(hex_str):
     return f"opt {blob}"
 
 
+def _candid_bytes(data: bytes) -> str:
+    """Candid text for a blob with no backslash in it (vec of nat8), for
+    candid text inside code that canister_exec sends."""
+    return "vec { " + "; ".join(f"{b} : nat8" for b in data) + " }"
+
+
+def _candid_opt_subaccount(hex_str):
+    """Like _candid_subaccount, as an ``opt vec nat8`` literal; None if invalid."""
+    if _candid_subaccount(hex_str) is None:
+        return None
+    if not hex_str:
+        return "null"
+    return "opt " + _candid_bytes(bytes.fromhex(hex_str.strip().lower().zfill(64)))
+
+
+def _candid_label_hash(name: str) -> int:
+    """Candid's field and variant label hash."""
+    h = 0
+    for b in name.encode():
+        h = (h * 223 + b) % (1 << 32)
+    return h
+
+
+# Labels of an ICRC-1 transfer's answer: ic.candid_decode, with no types,
+# prints them as their hashes.
+_TRANSFER_LABELS = {
+    _candid_label_hash(n): n
+    for n in (
+        "Ok",
+        "Err",
+        "BadFee",
+        "BadBurn",
+        "InsufficientFunds",
+        "TooOld",
+        "CreatedInFuture",
+        "Duplicate",
+        "TemporarilyUnavailable",
+        "GenericError",
+        "expected_fee",
+        "min_burn_amount",
+        "balance",
+        "duplicate_of",
+        "error_code",
+        "message",
+    )
+}
+
+
+def _name_transfer_labels(text: str) -> str:
+    """Candid text with the transfer answer's label hashes named."""
+
+    def name(m):
+        label = _TRANSFER_LABELS.get(int(m.group(1).replace("_", "")))
+        return f"{label}{m.group(2)}" if label else m.group(0)
+
+    return re.sub(r"(?<![\w.])(\d[\d_]*)(\s*=)", name, text or "")
+
+
+def _transfer_outcome(response: str):
+    """``("ok", block)``, ``("err", text)`` or ``("unknown", text)`` for the
+    candid text of an icrc1_transfer answer. Only Ok is a transfer."""
+    named = _name_transfer_labels(response)
+    m = re.match(r"\s*\(\s*variant\s*\{\s*Ok\s*=\s*([\d_]+)", named)
+    if m:
+        return "ok", int(m.group(1).replace("_", ""))
+    if re.match(r"\s*\(\s*variant\s*\{\s*Err\s*=", named):
+        return "err", named.strip()
+    return "unknown", named.strip()
+
+
+def _wallet_transfer_message(data: dict) -> str:
+    """What a %wallet transfer result (written by the canister) means."""
+    sent = ""
+    if data.get("memo"):
+        sent = (
+            f" (created_at_time {data.get('created_at_time')}, "
+            f"memo {data.get('memo')})"
+        )
+    check = (
+        f"It may have been made: look for it in the ledger's history{sent} "
+        "before sending it again."
+    )
+    if "replied" not in data:
+        # A result an older shell wrote.
+        if not data.get("ok"):
+            return f"Transfer failed: {data.get('error', 'unknown error')}"
+        data = {"replied": True, "response": data.get("response", "")}
+    if not data["replied"]:
+        return f"Transfer failed: the ledger call was rejected: {data.get('error')}. {check}"
+    outcome, detail = _transfer_outcome(data.get("response", ""))
+    if outcome == "ok":
+        return f"Transfer successful: block {detail}{sent}"
+    if outcome == "err":
+        return f"Transfer failed: {detail}"
+    return f"Transfer outcome unknown, the ledger's answer: {detail}. {check}"
+
+
 def _wallet_balance(
     token: str, canister: str, network: str, subaccount: str = None
 ) -> str:
@@ -2078,12 +2254,22 @@ def _wallet_transfer(
 
     human = amount / (10**decimals)
 
-    to_sub_candid = _candid_subaccount(to_subaccount)
+    # vec nat8 literals: candid text inside the code canister_exec sends
+    # must hold no backslash.
+    to_sub_candid = _candid_opt_subaccount(to_subaccount)
     if to_sub_candid is None:
         return f"Invalid target subaccount hex: {to_subaccount}"
-    from_sub_candid = _candid_subaccount(from_subaccount)
+    from_sub_candid = _candid_opt_subaccount(from_subaccount)
     if from_sub_candid is None:
         return f"Invalid source subaccount hex: {from_subaccount}"
+
+    # A memo of its own for each transfer, and the canister's time as
+    # created_at_time: the ledger history shows whether a transfer whose
+    # outcome is unknown was made.
+    import secrets
+
+    memo = secrets.token_bytes(12)
+    memo_hex = memo.hex()
 
     # Generate canister code that sets up a timer callback
     esc_target = target.replace("'", "\\'")
@@ -2097,18 +2283,21 @@ def _wallet_transfer(
     transfer_code = (
         "import json as _json\n"
         "def _wallet_transfer_cb():\n"
+        "    _t = ic.time()\n"
+        f"    _sent = {{'created_at_time': _t, 'memo': '{memo_hex}'}}\n"
         "    try:\n"
-        f"        _args = ic.candid_encode('(record {{ to = record {{ owner = principal \"{esc_target}\"; subaccount = {to_sub_candid} }}; amount = {amount} : nat; fee = opt ({fee} : nat); memo = null; from_subaccount = {from_sub_candid}; created_at_time = null }})')\n"
+        f"        _tmpl = '(record {{ to = record {{ owner = principal \"{esc_target}\"; subaccount = {to_sub_candid} }}; amount = {amount} : nat; fee = opt ({fee} : nat); memo = opt {_candid_bytes(memo)}; from_subaccount = {from_sub_candid}; created_at_time = opt (__T__ : nat64) }})'\n"
+        "        _args = ic.candid_encode(_tmpl.replace('__T__', str(_t)))\n"
         f"        _result = yield ic.call_raw('{ledger}', 'icrc1_transfer', _args, 0)\n"
         "        if hasattr(_result, 'Ok') and _result.Ok is not None:\n"
         "            _decoded = ic.candid_decode(_result.Ok)\n"
-        "            _out = _json.dumps({'ok': True, 'response': str(_decoded)})\n"
+        "            _out = _json.dumps({'replied': True, 'response': str(_decoded), **_sent})\n"
         "        elif hasattr(_result, 'Err') and _result.Err is not None:\n"
-        "            _out = _json.dumps({'ok': False, 'error': str(_result.Err)})\n"
+        "            _out = _json.dumps({'replied': False, 'error': str(_result.Err), **_sent})\n"
         "        else:\n"
-        "            _out = _json.dumps({'ok': True, 'response': str(_result)})\n"
+        "            _out = _json.dumps({'replied': True, 'response': str(_result), **_sent})\n"
         "    except Exception as _e:\n"
-        "        _out = _json.dumps({'ok': False, 'error': str(_e)})\n"
+        "        _out = _json.dumps({'replied': True, 'response': 'error: ' + str(_e), **_sent})\n"
         "    with open('/tmp/_wallet_result.txt', 'w') as _f:\n"
         "        _f.write(_out)\n"
         "    try:\n"
@@ -2129,7 +2318,11 @@ def _wallet_transfer(
     # Send the code to canister
     result = canister_exec(transfer_code, canister, network)
     if result is None or "WALLET_TRANSFER_INITIATED" not in (result or ""):
-        return f"[error] failed to initiate transfer: {result}"
+        return (
+            f"[error] failed to initiate transfer: {result}\n"
+            f"If the call may have run, %wallet result shows the outcome; the "
+            f"transfer's memo is {memo_hex}."
+        )
 
     print(
         f"Transferring {human:.{decimals}f} {symbol} ({amount} e{decimals}) to {target}..."
@@ -2154,15 +2347,13 @@ def _wallet_transfer(
             json_str = poll_result.split("WALLET_RESULT:", 1)[1].strip()
             try:
                 data = json.loads(json_str)
-                if data.get("ok"):
-                    return f"Transfer successful: {data.get('response', '')}"
-                else:
-                    return f"Transfer failed: {data.get('error', 'unknown error')}"
             except json.JSONDecodeError:
                 return f"Transfer result: {json_str}"
+            return _wallet_transfer_message(data)
 
     return (
         "[timeout] Transfer initiated but result not yet available. Use: %wallet result"
+        f" (memo {memo_hex})"
     )
 
 
@@ -2182,12 +2373,9 @@ def _wallet_result(canister: str, network: str) -> str:
         json_str = result.split("WALLET_RESULT:", 1)[1].strip()
         try:
             data = json.loads(json_str)
-            if data.get("ok"):
-                return f"Last transfer: OK — {data.get('response', '')}"
-            else:
-                return f"Last transfer: FAILED — {data.get('error', 'unknown')}"
         except json.JSONDecodeError:
             return f"Last transfer result: {json_str}"
+        return "Last transfer: " + _wallet_transfer_message(data)
     return result or "No wallet result found."
 
 
@@ -2868,12 +3056,13 @@ def _vetkey_node_call(cmd_dict: dict) -> dict:
     """Call the vetkeys Node.js helper and return the parsed JSON response."""
     import json
 
+    _local("%vetkey encrypt and decrypt (Node.js on this machine)")
     helper_path = os.path.join(os.path.dirname(__file__), "vetkeys_helper.js")
     if not os.path.exists(helper_path):
         return {"ok": False, "error": f"vetkeys_helper.js not found at {helper_path}"}
 
     try:
-        proc = subprocess.run(
+        proc = _local_run(
             ["node", helper_path],
             input=json.dumps(cmd_dict),
             capture_output=True,
@@ -3166,6 +3355,7 @@ def _handle_vetkey(args: str, canister: str, network: str) -> str:
     if subcmd == "encrypt":
         if not rest:
             return "Usage: %vetkey encrypt <file_or_text> [--scope <text>] [--input <text>]"
+        _local("%vetkey encrypt and decrypt (Node.js on this machine)")
         return _vetkey_encrypt(
             rest,
             canister,
@@ -3178,6 +3368,7 @@ def _handle_vetkey(args: str, canister: str, network: str) -> str:
     if subcmd == "decrypt":
         if not rest:
             return "Usage: %vetkey decrypt <file_or_text> [--scope <text>] [--input <text>]"
+        _local("%vetkey encrypt and decrypt (Node.js on this machine)")
         return _vetkey_decrypt(
             rest,
             canister,
@@ -3270,10 +3461,10 @@ def _wget(url: str, dest: str, canister: str, network: str) -> str:
     try:
         r = _run_icp_with_retries(cmd, timeout_s=120)
         if r.returncode != 0:
-            return f"[icp error] {r.stderr.strip()}"
+            return _update_failed(f"[icp error] {r.stderr.strip()}", r.stderr)
         return _parse_candid(r.stdout)
     except subprocess.TimeoutExpired:
-        return "[error] download timed out (120s)"
+        return _update_failed("[error] download timed out (120s)")
     except FileNotFoundError:
         return "[error] icp not found — install icp-cli"
 
@@ -3992,7 +4183,6 @@ _CRYPTO_USAGE = (
     "  %crypto revoke <scope> --from-group <group>      Delete group members' envelopes\n"
     "\n"
     "  %crypto envelopes <scope>                        List who has access to a scope\n"
-    "  %crypto init [--scope <s>]                       Create a new DEK for a scope\n"
     "\n"
     "  To encrypt or decrypt a file or text, use %vetkey encrypt / %vetkey decrypt."
 )
@@ -4066,29 +4256,6 @@ def _crypto_envelopes_code(scope: str) -> str:
         "        _groups = _group_map.get(_p, [])\n"
         "        _g = f' (groups: {\", \".join(_groups)})' if _groups else ''\n"
         "        print(f'  {_p}{_self}{_g}')\n"
-    )
-
-
-def _crypto_init_code(scope: str) -> str:
-    """Generate on-canister code for %crypto init --scope <s>."""
-    esc = scope.replace("'", "\\'")
-    return (
-        "import os as _os\n"
-        "from ic_basilisk_toolkit.crypto import KeyEnvelope, encode_envelope\n"
-        f"_scope = '{esc}'\n"
-        "_caller = ic.caller().to_str()\n"
-        "_existing = None\n"
-        "for _e in KeyEnvelope.instances():\n"
-        "    if str(_e.scope) == _scope and str(_e.principal) == _caller:\n"
-        "        _existing = _e\n"
-        "        break\n"
-        "if _existing:\n"
-        "    print(f'Scope {_scope} already initialized for you.')\n"
-        "else:\n"
-        "    _dek = _os.urandom(32)\n"
-        "    KeyEnvelope(scope=_scope, principal=_caller, wrapped_dek=encode_envelope(_dek.hex()))\n"
-        "    print(f'Created DEK for scope {_scope}.')\n"
-        "    print(f'Wrapped for: {_caller} (self)')\n"
     )
 
 
@@ -4196,6 +4363,16 @@ _CRYPTO_NOT_ENCRYPTED = (
 )
 
 
+# %crypto init stored the scope's key, hex-encoded, in the caller's envelope
+# (env:v=2:k=<key hex>): an envelope that wrapped nothing. It now refuses,
+# before any canister call, as CryptoService.init_scope does.
+_CRYPTO_INIT_REMOVED = (
+    "%crypto init is removed: it stored the scope's key as plain hex, not "
+    "wrapped. Envelopes hold only keys a client wrapped; to encrypt or decrypt, "
+    "use %vetkey encrypt and %vetkey decrypt."
+)
+
+
 def _handle_crypto(args: str, canister: str, network: str) -> str:
     """Dispatch %crypto subcommands."""
     parts = args.strip().split()
@@ -4218,12 +4395,7 @@ def _handle_crypto(args: str, canister: str, network: str) -> str:
         return canister_exec(_crypto_envelopes_code(parts[1]), canister, network)
 
     if subcmd == "init":
-        scope = "default"
-        if "--scope" in parts:
-            idx = parts.index("--scope")
-            if idx + 1 < len(parts):
-                scope = parts[idx + 1]
-        return canister_exec(_crypto_init_code(scope), canister, network)
+        return _CRYPTO_INIT_REMOVED
 
     if subcmd in ("encrypt", "decrypt", "encrypt-text", "decrypt-text"):
         return _CRYPTO_NOT_ENCRYPTED
@@ -4275,6 +4447,22 @@ def _handle_crypto(args: str, canister: str, network: str) -> str:
     return f"Unknown crypto command: {subcmd}\n\n" + _CRYPTO_USAGE
 
 
+def _whoami() -> str:
+    """The principal of the identity the shell was started with (fixed
+    arguments: nothing a session types reaches this call)."""
+    cmd = ["icp", "identity", "principal"]
+    if _IDENTITY:
+        cmd.extend(["--identity", _IDENTITY])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            return f"[icp error] {r.stderr.strip()}"
+        identity_name = _IDENTITY or "(default)"
+        return f"{r.stdout.strip()}  [{identity_name}]"
+    except FileNotFoundError:
+        return "[error] icp not found \u2014 install icp-cli"
+
+
 def _handle_raw_magic(stripped: str) -> str:
     """Toggle or set local raw-output mode. Never sent to the canister."""
     global _RAW_OUTPUT
@@ -4320,6 +4508,7 @@ def _handle_magic(line: str, canister: str, network: str) -> str:
             return "Usage: %get <remote_path> [local_path]"
         remote = parts[0]
         local = parts[1] if len(parts) > 1 else os.path.basename(remote)
+        _local("%get (it writes a local file)")
         esc = remote.replace("'", "\\'")
         dl_code = (
             "import base64 as _b64\n"
@@ -4339,8 +4528,8 @@ def _handle_magic(line: str, canister: str, network: str) -> str:
             import base64
 
             data = base64.b64decode(result)
-            os.makedirs(os.path.dirname(local) or ".", exist_ok=True)
-            with open(local, "wb") as f:
+            _local_makedirs(os.path.dirname(local) or ".")
+            with _local_open(local, "wb") as f:
                 f.write(data)
             return f"Downloaded {remote} -> {local} ({len(data)} bytes)"
         except Exception as e:
@@ -4354,7 +4543,7 @@ def _handle_magic(line: str, canister: str, network: str) -> str:
         local = parts[0]
         remote = parts[1] if len(parts) > 1 else os.path.basename(local)
         try:
-            with open(local, "rb") as f:
+            with _local_open(local, "rb", "%put (it reads a local file)") as f:
                 data = f.read()
         except FileNotFoundError:
             return f"[error] local file not found: {local}"
@@ -4463,17 +4652,7 @@ def _handle_magic(line: str, canister: str, network: str) -> str:
 
     # %whoami — show the principal of the current icp identity
     if stripped == "%whoami":
-        cmd = ["icp", "identity", "principal"]
-        if _IDENTITY:
-            cmd.extend(["--identity", _IDENTITY])
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            if r.returncode != 0:
-                return f"[icp error] {r.stderr.strip()}"
-            identity_name = _IDENTITY or "(default)"
-            return f"{r.stdout.strip()}  [{identity_name}]"
-        except FileNotFoundError:
-            return "[error] icp not found \u2014 install icp-cli"
+        return _whoami()
 
     # %info — comprehensive canister information
     if stripped == "%info":
@@ -4682,7 +4861,6 @@ CRYPTO (Keys and Access)
   %crypto share <target>      Share encrypted file
   %crypto revoke <target>     Revoke shared access
   %crypto envelopes           List key envelopes
-  %crypto init                Initialize encryption
   To encrypt or decrypt, use %vetkey encrypt / %vetkey decrypt.""",
     "repl": """\
 REPL COMMANDS
@@ -4698,7 +4876,11 @@ REPL COMMANDS
   %raw [on|off]            Print exact canister strings (disable pretty-print)
   !<cmd>                   Run local OS command
   :q / exit                Quit the shell
-  :help [topic]            Show help (topics listed below)""",
+  :help [topic]            Show help (topics listed below)
+
+  In a session basilisk sshd started, !, %get, %put, %db export to a
+  file, %db import and %vetkey encrypt/decrypt are refused: such a
+  session reaches the canister only.""",
 }
 
 
@@ -4757,20 +4939,27 @@ def run_interactive(canister: str, network: str):
         if stripped in (":q", "exit", "quit"):
             break
         if stripped == "clear":
-            os.system("clear")
+            # ANSI clear and home; no process.
+            print("\033[H\033[2J\033[3J", end="")
+            sys.stdout.flush()
             continue
         if stripped == ":help" or stripped.startswith(":help "):
             topic = stripped[6:].strip() or None
             _print_help(topic)
             continue
 
-        # Local OS commands
-        if stripped.startswith("!"):
-            os.system(stripped[1:])
-            continue
+        try:
+            # Local OS commands
+            if stripped.startswith("!"):
+                _local_system(stripped[1:])
+                continue
 
-        # Magic commands
-        magic_result = _handle_magic(stripped, canister, network)
+            # Magic commands
+            magic_result = _handle_magic(stripped, canister, network)
+        except LocalAccessRefused as e:
+            print(e)
+            sys.stdout.flush()
+            continue
         if magic_result is not None:
             _print_output(magic_result)
             continue
@@ -4801,10 +4990,14 @@ def run_oneshot(code: str, canister: str, network: str):
     """One-shot mode: execute code string and exit."""
     # Handle magic commands and ! commands in one-shot mode too
     stripped = code.strip()
-    if stripped.startswith("!"):
-        os.system(stripped[1:])
-        return
-    magic_result = _handle_magic(stripped, canister, network)
+    try:
+        if stripped.startswith("!"):
+            _local_system(stripped[1:])
+            return
+        magic_result = _handle_magic(stripped, canister, network)
+    except LocalAccessRefused as e:
+        print(e, file=sys.stderr)
+        sys.exit(1)
     if magic_result is not None:
         _print_output(magic_result)
         return
@@ -4814,7 +5007,8 @@ def run_oneshot(code: str, canister: str, network: str):
 def run_file(filepath: str, canister: str, network: str):
     """File mode: execute a script file on the canister."""
     try:
-        code = open(filepath).read()
+        with _local_open(filepath, "r", "a script file on this machine") as f:
+            code = f.read()
     except FileNotFoundError:
         print(f"basilisk: {filepath}: No such file", file=sys.stderr)
         sys.exit(1)
@@ -4838,11 +5032,12 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
         4. Caller reads <outbox>, waits for READY marker, repeats
     """
     READY = "---READY---"
+    _local("watch mode (it reads and writes local files)")
 
-    # Initialize
-    with open(inbox, "w") as f:
+    # Initialize (files of mode 0600; a symbolic link is not followed)
+    with _local_open(inbox, "w", private=True) as f:
         f.write("")
-    with open(outbox, "w") as f:
+    with _local_open(outbox, "w", private=True) as f:
         f.write(f"{READY}\n")
 
     net_label = network or "local"
@@ -4865,12 +5060,12 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
                 continue
             last_mtime = current_mtime
 
-            with open(inbox, "r") as f:
+            with _local_open(inbox, "r") as f:
                 code = f.read().strip()
             if not code:
                 continue
             if code in (":q", "exit", "quit"):
-                with open(outbox, "w") as f:
+                with _local_open(outbox, "w", private=True) as f:
                     f.write(f"Session ended.\n{READY}\n")
                 break
 
@@ -4882,7 +5077,7 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
 
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
-                    os.system(stripped[1:])
+                    _local_system(stripped[1:])
                 result = buf.getvalue()
             else:
                 magic_result = _handle_magic(stripped, canister, network)
@@ -4898,7 +5093,7 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
             ):
                 result = _format_exec_error(result)
 
-            with open(outbox, "w") as f:
+            with _local_open(outbox, "w", private=True) as f:
                 if result and result.strip():
                     f.write(result.rstrip() + "\n")
                 f.write(f"{READY}\n")
@@ -4906,7 +5101,7 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
         except KeyboardInterrupt:
             break
         except Exception as e:
-            with open(outbox, "w") as f:
+            with _local_open(outbox, "w", private=True) as f:
                 f.write(f"[basilisk shell error] {e}\n{READY}\n")
 
 
@@ -4934,7 +5129,9 @@ def main():
         action="store_true",
         help="Print exact canister strings (disable JSON pretty-print)",
     )
-    parser.add_argument("-c", dest="code", default=None, help="Execute code string")
+    parser.add_argument(
+        "-c", "--code", dest="code", default=None, help="Execute code string"
+    )
     parser.add_argument(
         "--watch",
         default=None,
@@ -4943,25 +5140,36 @@ def main():
     )
     parser.add_argument(
         "--outbox",
-        default="/tmp/basilisk_shell_out",
-        help="Output file for watch mode (default: /tmp/basilisk_shell_out)",
+        default=None,
+        help="Output file for watch mode (default: the inbox's path + .out)",
     )
     parser.add_argument(
         "--login",
         action="store_true",
         help="Force interactive mode (used by basilisk sshd)",
     )
+    parser.add_argument(
+        "--no-local",
+        action="store_true",
+        help="Reach the canister only: refuse `!` and every command that "
+        "reads or writes a local file (used by basilisk sshd)",
+    )
     parser.add_argument("file", nargs="?", default=None, help="Script file to execute")
 
     args = parser.parse_args()
 
-    global _IDENTITY, _VERBOSE, _RAW_OUTPUT
+    if args.no_local and (args.watch or args.file):
+        parser.error("--no-local cannot be combined with --watch or a script file")
+
+    global _IDENTITY, _VERBOSE, _RAW_OUTPUT, _NO_LOCAL
     _IDENTITY = args.identity
     _VERBOSE = bool(args.verbose)
     _RAW_OUTPUT = bool(args.raw)
+    _NO_LOCAL = bool(args.no_local)
 
     if args.watch:
-        run_watch(args.canister, args.network, args.watch, args.outbox)
+        outbox = args.outbox or f"{args.watch}.out"
+        run_watch(args.canister, args.network, args.watch, outbox)
     elif args.code:
         run_oneshot(args.code, args.canister, args.network)
     elif args.file:
