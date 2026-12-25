@@ -344,6 +344,15 @@ def _pass1_schema(writes, schemas):
                 )
 
 
+_INFINITY = float("inf")
+
+
+def _is_finite(value):
+    """False for a float NaN or infinity: NaN compares False with any bound,
+    and an infinity passes a bound on its other side."""
+    return type(value) is not float or -_INFINITY < value < _INFINITY
+
+
 def _pass2_authorization(writes, capability, schemas, rules):
     """Pass 2 — write-scope, declared constraints, and write-time rules,
     over EVERY write."""
@@ -369,6 +378,11 @@ def _pass2_authorization(writes, capability, schemas, rules):
                     f"value (enum)"
                 )
             lo, hi = spec.get("min"), spec.get("max")
+            if (lo is not None or hi is not None) and not _is_finite(value):
+                raise ResultRejected(
+                    f"field '{name}' for class '{cls}' is not a finite "
+                    f"number (it has declared limits)"
+                )
             if lo is not None and value < lo:
                 raise ResultRejected(
                     f"field '{name}' for class '{cls}' is below the "
