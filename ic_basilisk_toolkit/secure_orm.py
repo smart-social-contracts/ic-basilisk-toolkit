@@ -512,8 +512,16 @@ def setup_secure_orm(
     )
 
 
+_ANONYMOUS = "2vxsx-fae"
+
+
 class SecureORM:
     """Host-side secure ORM: Cedar checks, RPC dispatch, sandboxed REPL."""
+
+    # REPL sandboxes kept at once. _basilisk_sandbox holds at most 8 in a
+    # canister; one stays free for other code. When all are taken, the one
+    # used longest ago is closed (its session starts again on its next call).
+    MAX_SANDBOXES = 7
 
     def __init__(
         self,
@@ -939,8 +947,24 @@ class SecureORM:
             return self._delete(cls, principal_id, kwargs or {})
         raise RpcError(f"unknown action {action!r}")
 
+    def _close_sandbox(self, principal_id: str) -> None:
+        handle = self._sandboxes.pop(principal_id, None)
+        if handle is None:
+            return
+        try:
+            import _basilisk_sandbox as sb
+
+            sb.close_subinterpreter(handle)
+        except Exception:
+            pass
+
     def shell(self, code: str) -> str:
-        """Run *code* in a per-principal sandbox; mutations go through handle_rpc."""
+        """Run *code* in a per-principal sandbox; mutations go through handle_rpc.
+
+        Each principal has a sandbox of its own, at most ``MAX_SANDBOXES`` at
+        once (the one used longest ago is closed for a new one); the
+        anonymous principal has none. A sandbox whose budget ran out is
+        closed, so the next call starts a new one."""
         try:
             import _basilisk_sandbox as sb
         except ImportError as exc:
@@ -959,6 +983,11 @@ class SecureORM:
             raise RuntimeError("basilisk sandbox helpers are not available") from exc
 
         principal_id = str(ic.caller())
+        if principal_id == _ANONYMOUS:
+            return (
+                "PermissionError: the anonymous principal has no sandbox; "
+                "call with an identity\n"
+            )
 
         if not self._sandbox_hash:
             self._sandbox_hash = sb.sha256(self._stub_source)
@@ -979,21 +1008,30 @@ class SecureORM:
             except RpcError as exc:
                 raise RuntimeError(str(exc)) from exc
 
-        handle = self._sandboxes.get(principal_id)
+        # Kept in order of use: the first is the one used longest ago.
+        handle = self._sandboxes.pop(principal_id, None)
         if handle is None:
-            handle = spawn_sandboxed(
-                self._stub_source,
-                self._sandbox_hash,
-                cap,
-                handler,
-                budget=self._budget,
-            )
-            self._sandboxes[principal_id] = handle
+            while len(self._sandboxes) >= self.MAX_SANDBOXES:
+                self._close_sandbox(next(iter(self._sandboxes)))
+            try:
+                handle = spawn_sandboxed(
+                    self._stub_source,
+                    self._sandbox_hash,
+                    cap,
+                    handler,
+                    budget=self._budget,
+                )
+            except BudgetExceeded as exc:
+                return f"BudgetExceeded: {exc}\n"
+            except RuntimeError as exc:
+                return _format_sandbox_error(str(exc)) + "\n"
+        self._sandboxes[principal_id] = handle
 
         try:
             result = call_sandboxed(handle, "eval_repl", {"code": code})
         except BudgetExceeded as exc:
-            return f"BudgetExceeded: {exc}\n"
+            self._close_sandbox(principal_id)
+            return f"BudgetExceeded: {exc} (the next call starts a new session)\n"
         except (RuntimeError, PermissionError) as exc:
             return _format_sandbox_error(str(exc)) + "\n"
 

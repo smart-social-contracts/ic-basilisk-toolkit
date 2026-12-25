@@ -701,3 +701,93 @@ class TestBasiliskSandboxFallback:
         _ensure_basilisk_sandbox()
 
         assert sys.modules["basilisk.sandbox"] is real
+
+
+class TestShellSandboxes:
+    """SecureORM.shell keeps at most MAX_SANDBOXES sandboxes, closes the one
+    used longest ago for a new one, closes one whose budget ran out, and has
+    none for the anonymous principal."""
+
+    @pytest.fixture
+    def sandbox(self, monkeypatch):
+        import types
+
+        import basilisk
+
+        state = {"spawned": [], "closed": [], "caller": "p0", "budget_out": False}
+
+        class BudgetExceeded(Exception):
+            pass
+
+        class FakeIc:
+            @staticmethod
+            def caller():
+                return state["caller"]
+
+        def spawn_sandboxed(source, content_hash, cap, handler, budget=0):
+            handle = len(state["spawned"]) + 1
+            state["spawned"].append((handle, cap["context_id"]))
+            return handle
+
+        def call_sandboxed(handle, name, kwargs):
+            if state["budget_out"]:
+                raise BudgetExceeded("instruction budget exhausted")
+            return f"ran in {handle}"
+
+        sb = types.ModuleType("_basilisk_sandbox")
+        sb.sha256 = lambda source: "hash"
+        sb.approve_hash = lambda h: None
+        sb.close_subinterpreter = lambda h: state["closed"].append(h)
+        helpers = types.ModuleType("basilisk.sandbox")
+        helpers.BudgetExceeded = BudgetExceeded
+        helpers.build_capability = lambda m, p, context_id="": {
+            "context_id": context_id
+        }
+        helpers.call_sandboxed = call_sandboxed
+        helpers.spawn_sandboxed = spawn_sandboxed
+        monkeypatch.setitem(sys.modules, "_basilisk_sandbox", sb)
+        monkeypatch.setitem(sys.modules, "basilisk.sandbox", helpers)
+        monkeypatch.setattr(basilisk, "ic", FakeIc, raising=False)
+        return state
+
+    def _call(self, orm, state, caller):
+        state["caller"] = caller
+        return orm.shell("1")
+
+    def test_anonymous_has_no_sandbox(self, fake_cedar, sandbox):
+        orm = _make_orm(fake_cedar)
+        out = self._call(orm, sandbox, "2vxsx-fae")
+        assert out.startswith("PermissionError") and "anonymous" in out
+        assert sandbox["spawned"] == []
+
+    def test_at_most_max_sandboxes_and_the_oldest_is_closed(self, fake_cedar, sandbox):
+        orm = _make_orm(fake_cedar)
+        n = orm.MAX_SANDBOXES
+        assert n == 7
+        for i in range(n):
+            self._call(orm, sandbox, f"p{i}")
+        # p0 used again: p1 is now the one used longest ago.
+        assert self._call(orm, sandbox, "p0") == "ran in 1"
+        assert self._call(orm, sandbox, "p7") == f"ran in {n + 1}"
+        assert sandbox["closed"] == [2]
+        assert len(orm._sandboxes) == n
+        assert "p1" not in orm._sandboxes and "p0" in orm._sandboxes
+        # p1 comes back with a new sandbox; p2 makes room.
+        assert self._call(orm, sandbox, "p1") == f"ran in {n + 2}"
+        assert sandbox["closed"] == [2, 3]
+
+    def test_a_principal_keeps_its_sandbox(self, fake_cedar, sandbox):
+        orm = _make_orm(fake_cedar)
+        assert self._call(orm, sandbox, "p0") == "ran in 1"
+        assert self._call(orm, sandbox, "p0") == "ran in 1"
+        assert [c for _, c in sandbox["spawned"]] == ["p0"]
+
+    def test_a_sandbox_out_of_budget_is_closed(self, fake_cedar, sandbox):
+        orm = _make_orm(fake_cedar)
+        self._call(orm, sandbox, "p0")
+        sandbox["budget_out"] = True
+        out = self._call(orm, sandbox, "p0")
+        assert out.startswith("BudgetExceeded") and "new session" in out
+        assert sandbox["closed"] == [1] and "p0" not in orm._sandboxes
+        sandbox["budget_out"] = False
+        assert self._call(orm, sandbox, "p0") == "ran in 2"
