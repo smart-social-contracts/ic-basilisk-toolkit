@@ -141,13 +141,12 @@ class FXService:
         List all registered FX pairs with their latest rates.
 
         Returns:
-            List of dicts with pair info.
+            List of dicts with pair info; ``human_rate`` is None for a pair
+            with no rate yet (``last_error`` says why when a fetch failed).
         """
         pairs = []
         for pair in FXPair.instances():
-            human_rate = (
-                pair.rate / (10**pair.decimals) if pair.rate and pair.decimals else 0.0
-            )
+            human_rate = _human_rate(pair)
             pairs.append(
                 {
                     "name": pair.name,
@@ -201,9 +200,7 @@ class FXService:
         pair = FXPair[f"{base_symbol}/{quote_symbol}"]
         if pair is None:
             return None
-        human_rate = (
-            pair.rate / (10**pair.decimals) if pair.rate and pair.decimals else 0.0
-        )
+        human_rate = _human_rate(pair)
         return {
             "pair": pair.name,
             "rate": human_rate,
@@ -370,3 +367,11 @@ class FXService:
             pair.last_error = str(e)[:255]
             logger.error(f"Exception fetching {name}: {traceback.format_exc()}")
             return None
+
+
+def _human_rate(pair):
+    """The rate as a float, or None when no rate has been fetched: a pair
+    whose fetches failed never reads as a rate of 0."""
+    if not pair.rate:
+        return None
+    return pair.rate / (10 ** (pair.decimals or 0))
