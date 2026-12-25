@@ -1,10 +1,16 @@
 """Tip Jar — Canister endpoints.
 
-All ``@query`` and ``@update`` decorated functions are automatically
-discovered by the basilisk build system and exposed in the Candid
-interface.  They must be imported into ``main.py`` (via
-``from endpoints import *``) so the Rust dispatcher can find them in
-the entry module's global namespace at runtime.
+The ``@query`` and ``@update`` decorated functions here are discovered by
+the basilisk build system and exposed in the Candid interface.  They must
+be imported into ``main.py`` (via ``from endpoints import *``) so the Rust
+dispatcher can find them in the entry module's global namespace at runtime.
+
+The controller-only methods, ``withdraw`` and ``read_secret_notes``, are
+declared in ``main.py`` with their guard.  Their bodies are here as plain
+functions, ``_withdraw`` and ``_read_secret_notes``, with no decorator and
+a name of their own: the build keeps the first declaration of a method
+name it finds, so a second, unguarded declaration here would be the one
+the canister exposes.
 
 Sections:
   1. Query endpoints   — read-only, no inter-canister calls
@@ -451,9 +457,8 @@ def submit_secret_note(sender_name: text, note_text: text) -> text:
     return json.dumps({"status": "ok", "note_id": note._id})
 
 
-@query
-def read_secret_notes() -> text:
-    """Read all secret notes (controller-only, guarded in main.py).
+def _read_secret_notes() -> str:
+    """The body of ``read_secret_notes``, which main.py declares for controllers only.
 
     Decrypts the stored notes and returns them as JSON.
     """
@@ -483,8 +488,8 @@ def get_public_key() -> Async[text]:
     return f"Public key ({len(pub)} bytes): {pub.hex()[:64]}..."
 
 
-# Withdraw donated tokens to a specified principal (controller-only).
-# The guard is applied in main.py via re-decoration (same pattern as read_secret_notes).
+# Withdraw donated tokens to a specified principal: the body of ``withdraw``, which main.py
+# declares for controllers only (as ``read_secret_notes``).
 #
 # Usage with icp-cli:
 #   icp canister call tip_jar_backend withdraw '("ckBTC", "xxxxx-xxxxx-xxxxx-xxxxx-cai", 100000)' -e ic
@@ -493,9 +498,8 @@ def get_public_key() -> Async[text]:
 #   icp canister call tip_jar_backend withdraw '("ckETH", "xxxxx-xxxxx-xxxxx-xxxxx-cai", 1000000000000000)' -e ic
 #
 # Amounts are in smallest units: satoshis (ckBTC), wei (ckETH), e8s (ICP), 1e-6 (ckUSDC).
-@update
-def withdraw(token_name: text, to_principal: text, amount: nat64) -> Async[text]:
-    """Withdraw donated tokens to a specified address (controller-only, guarded in main.py)."""
+def _withdraw(token_name: str, to_principal: str, amount: int):
+    """The body of ``withdraw``, which main.py declares for controllers only."""
     if token_name not in _SUPPORTED_TOKENS:
         return json.dumps({"error": f"Unsupported token. Choose from: {', '.join(_SUPPORTED_TOKENS)}"})
     if amount <= 0:

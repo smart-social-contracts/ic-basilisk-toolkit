@@ -1,9 +1,11 @@
 """Tip Jar — A basilisk canister template demonstrating all major features.
 
 This is the **entry point** for the basilisk build system.  It sets up
-persistent storage, imports entity models and service singletons, and
-pulls all ``@query`` / ``@update`` endpoints into the global namespace
-so the Rust dispatcher can find them at runtime.
+persistent storage, imports entity models and service singletons, pulls
+the ``@query`` / ``@update`` endpoints of ``endpoints.py`` into the global
+namespace so the Rust dispatcher can find them at runtime, and declares
+the controller-only methods (``withdraw``, ``read_secret_notes``,
+``__shell__``) with their guard.
 
 Features demonstrated:
   - Persistent database (ic-python-db entities via StableBTreeMap)
@@ -59,11 +61,11 @@ setup_services()
 #   function must be in this module's globals.
 # ---------------------------------------------------------------------------
 
-from endpoints import *  # noqa: F401,F403 — exposes all canister methods
+from endpoints import *  # noqa: F401,F403 — exposes the methods declared there
 
-# Re-import guarded endpoints so we can re-decorate them with a guard below
-from endpoints import read_secret_notes as _read_secret_notes_unguarded
-from endpoints import withdraw as _withdraw_unguarded
+# The bodies of the controller-only methods declared below. ``import *`` skips names that begin with an underscore,
+# so they are imported by name; endpoints.py declares no method of these names (the build would keep that one).
+from endpoints import _read_secret_notes, _withdraw  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Step 5: Controller guard + interactive shell
@@ -82,14 +84,14 @@ def guard_against_non_controllers() -> GuardResult:
 @query(guard=guard_against_non_controllers)
 def read_secret_notes() -> text:
     """Read all decrypted secret notes (controller-only)."""
-    return _read_secret_notes_unguarded()
+    return _read_secret_notes()
 
 
 # Guard the withdraw endpoint — only controllers can withdraw tokens
 @update(guard=guard_against_non_controllers)
 def withdraw(token_name: text, to_principal: text, amount: nat64) -> Async[text]:
     """Withdraw donated tokens to a specified address (controller-only)."""
-    result = yield from _withdraw_unguarded(token_name, to_principal, amount)
+    result = yield from _withdraw(token_name, to_principal, amount)
     return result
 
 
