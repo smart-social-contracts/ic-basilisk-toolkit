@@ -103,6 +103,9 @@ class TestControllerAccess:
                 "call",
                 canister,
                 "status",
+                # The arguments, given: icp-cli builds them for an empty call only from the
+                # candid:service metadata, which a canister need not carry.
+                "()",
                 *_net_flags(canister, network),
             ],
             capture_output=True,
@@ -208,13 +211,13 @@ class TestNonControllerRejection:
 
     def test_non_controller_can_call_status(self, canister, network):
         """Unguarded endpoint should still work for non-controllers."""
-        r = self._call_as_non_controller(canister, network, "status")
+        r = self._call_as_non_controller(canister, network, "status", "()")
         assert r.returncode == 0
         assert "ok" in r.stdout.lower()
 
     def test_non_controller_can_call_whoami(self, canister, network):
         """Unguarded query endpoint should still work for non-controllers."""
-        r = self._call_as_non_controller(canister, network, "whoami")
+        r = self._call_as_non_controller(canister, network, "whoami", "()")
         assert r.returncode == 0
         # Should return the non-controller's principal (not empty/error)
         assert len(r.stdout.strip()) > 10
