@@ -338,6 +338,52 @@ _VERBOSE = False
 # --raw / %raw: print exact canister strings (skip local JSON pretty-print)
 _RAW_OUTPUT = False
 
+# --no-local: set in every shell basilisk sshd starts. Such a session reaches
+# its canister and nothing else on this machine. Every place in this module
+# that opens a local path or starts a process from what a session typed goes
+# through _local(), which refuses then. The icp calls the shell makes to reach
+# the canister keep the canister, network and identity given on the command
+# line; no command changes them.
+_NO_LOCAL = False
+
+
+class LocalAccessRefused(Exception):
+    """Raised by _local() in a session basilisk sshd started."""
+
+
+def _local(what: str) -> None:
+    """The one check in front of local files and processes: refuses in a
+    session basilisk sshd started (--no-local), passes otherwise."""
+    if _NO_LOCAL:
+        raise LocalAccessRefused(
+            f"[refused] {what}: a session basilisk sshd started reaches its "
+            "canister only, not the machine sshd runs on"
+        )
+
+
+def _local_open(path: str, mode: str = "r", what: str = ""):
+    """open() for a local path a session named."""
+    _local(what or f"opening the local file {path}")
+    return open(path, mode)
+
+
+def _local_makedirs(path: str, what: str = "") -> None:
+    """os.makedirs() for a local folder a session named."""
+    _local(what or f"making the local folder {path}")
+    os.makedirs(path, exist_ok=True)
+
+
+def _local_system(command: str) -> int:
+    """`!command`: runs a local shell command."""
+    _local("`!` (a command on this machine)")
+    return os.system(command)
+
+
+def _local_run(argv: list, what: str = "", **kwargs):
+    """subprocess.run() of a local program a session's input reaches."""
+    _local(what or f"running {argv[0]} on this machine")
+    return subprocess.run(argv, **kwargs)
+
 
 def _net_flags(canister: str, network: str = None) -> list[str]:
     """icp network selection: principals use -n <network>, names use -e <env>."""
@@ -909,6 +955,8 @@ def _handle_db(args: str, canister: str, network: str) -> str:
             export_parts = [rest, rest2]
         entity_type = export_parts[0]
         out_file = export_parts[1] if len(export_parts) > 1 else None
+        if out_file:
+            _local("%db export to a local file")
 
         result = canister_exec(_db_export_code(entity_type), canister, network)
         if result is None:
@@ -924,8 +972,8 @@ def _handle_db(args: str, canister: str, network: str) -> str:
                 records = json.loads(payload)
 
                 if out_file:
-                    os.makedirs(os.path.dirname(out_file) or ".", exist_ok=True)
-                    with open(out_file, "w") as f:
+                    _local_makedirs(os.path.dirname(out_file) or ".")
+                    with _local_open(out_file, "w") as f:
                         json.dump(records, f, indent=2, default=str)
                     return (
                         f"Exported {len(records)} {entity_type} entities -> {out_file}"
@@ -944,7 +992,7 @@ def _handle_db(args: str, canister: str, network: str) -> str:
             import_file = rest  # first arg is the file
 
         try:
-            with open(import_file, "r") as f:
+            with _local_open(import_file, "r", "%db import from a local file") as f:
                 data = f.read()
         except FileNotFoundError:
             return f"[error] file not found: {import_file}"
@@ -2868,12 +2916,13 @@ def _vetkey_node_call(cmd_dict: dict) -> dict:
     """Call the vetkeys Node.js helper and return the parsed JSON response."""
     import json
 
+    _local("%vetkey encrypt and decrypt (Node.js on this machine)")
     helper_path = os.path.join(os.path.dirname(__file__), "vetkeys_helper.js")
     if not os.path.exists(helper_path):
         return {"ok": False, "error": f"vetkeys_helper.js not found at {helper_path}"}
 
     try:
-        proc = subprocess.run(
+        proc = _local_run(
             ["node", helper_path],
             input=json.dumps(cmd_dict),
             capture_output=True,
@@ -3166,6 +3215,7 @@ def _handle_vetkey(args: str, canister: str, network: str) -> str:
     if subcmd == "encrypt":
         if not rest:
             return "Usage: %vetkey encrypt <file_or_text> [--scope <text>] [--input <text>]"
+        _local("%vetkey encrypt and decrypt (Node.js on this machine)")
         return _vetkey_encrypt(
             rest,
             canister,
@@ -3178,6 +3228,7 @@ def _handle_vetkey(args: str, canister: str, network: str) -> str:
     if subcmd == "decrypt":
         if not rest:
             return "Usage: %vetkey decrypt <file_or_text> [--scope <text>] [--input <text>]"
+        _local("%vetkey encrypt and decrypt (Node.js on this machine)")
         return _vetkey_decrypt(
             rest,
             canister,
@@ -4275,6 +4326,22 @@ def _handle_crypto(args: str, canister: str, network: str) -> str:
     return f"Unknown crypto command: {subcmd}\n\n" + _CRYPTO_USAGE
 
 
+def _whoami() -> str:
+    """The principal of the identity the shell was started with (fixed
+    arguments: nothing a session types reaches this call)."""
+    cmd = ["icp", "identity", "principal"]
+    if _IDENTITY:
+        cmd.extend(["--identity", _IDENTITY])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            return f"[icp error] {r.stderr.strip()}"
+        identity_name = _IDENTITY or "(default)"
+        return f"{r.stdout.strip()}  [{identity_name}]"
+    except FileNotFoundError:
+        return "[error] icp not found \u2014 install icp-cli"
+
+
 def _handle_raw_magic(stripped: str) -> str:
     """Toggle or set local raw-output mode. Never sent to the canister."""
     global _RAW_OUTPUT
@@ -4320,6 +4387,7 @@ def _handle_magic(line: str, canister: str, network: str) -> str:
             return "Usage: %get <remote_path> [local_path]"
         remote = parts[0]
         local = parts[1] if len(parts) > 1 else os.path.basename(remote)
+        _local("%get (it writes a local file)")
         esc = remote.replace("'", "\\'")
         dl_code = (
             "import base64 as _b64\n"
@@ -4339,8 +4407,8 @@ def _handle_magic(line: str, canister: str, network: str) -> str:
             import base64
 
             data = base64.b64decode(result)
-            os.makedirs(os.path.dirname(local) or ".", exist_ok=True)
-            with open(local, "wb") as f:
+            _local_makedirs(os.path.dirname(local) or ".")
+            with _local_open(local, "wb") as f:
                 f.write(data)
             return f"Downloaded {remote} -> {local} ({len(data)} bytes)"
         except Exception as e:
@@ -4354,7 +4422,7 @@ def _handle_magic(line: str, canister: str, network: str) -> str:
         local = parts[0]
         remote = parts[1] if len(parts) > 1 else os.path.basename(local)
         try:
-            with open(local, "rb") as f:
+            with _local_open(local, "rb", "%put (it reads a local file)") as f:
                 data = f.read()
         except FileNotFoundError:
             return f"[error] local file not found: {local}"
@@ -4463,17 +4531,7 @@ def _handle_magic(line: str, canister: str, network: str) -> str:
 
     # %whoami — show the principal of the current icp identity
     if stripped == "%whoami":
-        cmd = ["icp", "identity", "principal"]
-        if _IDENTITY:
-            cmd.extend(["--identity", _IDENTITY])
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            if r.returncode != 0:
-                return f"[icp error] {r.stderr.strip()}"
-            identity_name = _IDENTITY or "(default)"
-            return f"{r.stdout.strip()}  [{identity_name}]"
-        except FileNotFoundError:
-            return "[error] icp not found \u2014 install icp-cli"
+        return _whoami()
 
     # %info — comprehensive canister information
     if stripped == "%info":
@@ -4698,7 +4756,11 @@ REPL COMMANDS
   %raw [on|off]            Print exact canister strings (disable pretty-print)
   !<cmd>                   Run local OS command
   :q / exit                Quit the shell
-  :help [topic]            Show help (topics listed below)""",
+  :help [topic]            Show help (topics listed below)
+
+  In a session basilisk sshd started, !, %get, %put, %db export to a
+  file, %db import and %vetkey encrypt/decrypt are refused: such a
+  session reaches the canister only.""",
 }
 
 
@@ -4757,20 +4819,27 @@ def run_interactive(canister: str, network: str):
         if stripped in (":q", "exit", "quit"):
             break
         if stripped == "clear":
-            os.system("clear")
+            # ANSI clear and home; no process.
+            print("\033[H\033[2J\033[3J", end="")
+            sys.stdout.flush()
             continue
         if stripped == ":help" or stripped.startswith(":help "):
             topic = stripped[6:].strip() or None
             _print_help(topic)
             continue
 
-        # Local OS commands
-        if stripped.startswith("!"):
-            os.system(stripped[1:])
-            continue
+        try:
+            # Local OS commands
+            if stripped.startswith("!"):
+                _local_system(stripped[1:])
+                continue
 
-        # Magic commands
-        magic_result = _handle_magic(stripped, canister, network)
+            # Magic commands
+            magic_result = _handle_magic(stripped, canister, network)
+        except LocalAccessRefused as e:
+            print(e)
+            sys.stdout.flush()
+            continue
         if magic_result is not None:
             _print_output(magic_result)
             continue
@@ -4801,10 +4870,14 @@ def run_oneshot(code: str, canister: str, network: str):
     """One-shot mode: execute code string and exit."""
     # Handle magic commands and ! commands in one-shot mode too
     stripped = code.strip()
-    if stripped.startswith("!"):
-        os.system(stripped[1:])
-        return
-    magic_result = _handle_magic(stripped, canister, network)
+    try:
+        if stripped.startswith("!"):
+            _local_system(stripped[1:])
+            return
+        magic_result = _handle_magic(stripped, canister, network)
+    except LocalAccessRefused as e:
+        print(e, file=sys.stderr)
+        sys.exit(1)
     if magic_result is not None:
         _print_output(magic_result)
         return
@@ -4814,7 +4887,8 @@ def run_oneshot(code: str, canister: str, network: str):
 def run_file(filepath: str, canister: str, network: str):
     """File mode: execute a script file on the canister."""
     try:
-        code = open(filepath).read()
+        with _local_open(filepath, "r", "a script file on this machine") as f:
+            code = f.read()
     except FileNotFoundError:
         print(f"basilisk: {filepath}: No such file", file=sys.stderr)
         sys.exit(1)
@@ -4838,11 +4912,12 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
         4. Caller reads <outbox>, waits for READY marker, repeats
     """
     READY = "---READY---"
+    _local("watch mode (it reads and writes local files)")
 
     # Initialize
-    with open(inbox, "w") as f:
+    with _local_open(inbox, "w") as f:
         f.write("")
-    with open(outbox, "w") as f:
+    with _local_open(outbox, "w") as f:
         f.write(f"{READY}\n")
 
     net_label = network or "local"
@@ -4865,12 +4940,12 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
                 continue
             last_mtime = current_mtime
 
-            with open(inbox, "r") as f:
+            with _local_open(inbox, "r") as f:
                 code = f.read().strip()
             if not code:
                 continue
             if code in (":q", "exit", "quit"):
-                with open(outbox, "w") as f:
+                with _local_open(outbox, "w") as f:
                     f.write(f"Session ended.\n{READY}\n")
                 break
 
@@ -4882,7 +4957,7 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
 
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
-                    os.system(stripped[1:])
+                    _local_system(stripped[1:])
                 result = buf.getvalue()
             else:
                 magic_result = _handle_magic(stripped, canister, network)
@@ -4898,7 +4973,7 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
             ):
                 result = _format_exec_error(result)
 
-            with open(outbox, "w") as f:
+            with _local_open(outbox, "w") as f:
                 if result and result.strip():
                     f.write(result.rstrip() + "\n")
                 f.write(f"{READY}\n")
@@ -4906,7 +4981,7 @@ def run_watch(canister: str, network: str, inbox: str, outbox: str):
         except KeyboardInterrupt:
             break
         except Exception as e:
-            with open(outbox, "w") as f:
+            with _local_open(outbox, "w") as f:
                 f.write(f"[basilisk shell error] {e}\n{READY}\n")
 
 
@@ -4934,7 +5009,9 @@ def main():
         action="store_true",
         help="Print exact canister strings (disable JSON pretty-print)",
     )
-    parser.add_argument("-c", dest="code", default=None, help="Execute code string")
+    parser.add_argument(
+        "-c", "--code", dest="code", default=None, help="Execute code string"
+    )
     parser.add_argument(
         "--watch",
         default=None,
@@ -4951,14 +5028,24 @@ def main():
         action="store_true",
         help="Force interactive mode (used by basilisk sshd)",
     )
+    parser.add_argument(
+        "--no-local",
+        action="store_true",
+        help="Reach the canister only: refuse `!` and every command that "
+        "reads or writes a local file (used by basilisk sshd)",
+    )
     parser.add_argument("file", nargs="?", default=None, help="Script file to execute")
 
     args = parser.parse_args()
 
-    global _IDENTITY, _VERBOSE, _RAW_OUTPUT
+    if args.no_local and (args.watch or args.file):
+        parser.error("--no-local cannot be combined with --watch or a script file")
+
+    global _IDENTITY, _VERBOSE, _RAW_OUTPUT, _NO_LOCAL
     _IDENTITY = args.identity
     _VERBOSE = bool(args.verbose)
     _RAW_OUTPUT = bool(args.raw)
+    _NO_LOCAL = bool(args.no_local)
 
     if args.watch:
         run_watch(args.canister, args.network, args.watch, args.outbox)

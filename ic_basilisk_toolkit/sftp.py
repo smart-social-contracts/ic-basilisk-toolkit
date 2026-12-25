@@ -3,6 +3,10 @@ Basilisk SFTP — virtual filesystem backed by a Basilisk canister's memfs.
 
 Each SFTP operation translates to Python code executed on the canister via
 __shell__. Binary data is base64-encoded for transport.
+
+Every request acts on the canister or is refused: asyncssh.SFTPServer's own
+methods act on the files of the machine sshd runs on, so each one a client
+can reach is defined here (tests/test_sshd_session.py checks it).
 """
 
 import base64
@@ -146,8 +150,7 @@ print('{_MARKER}' + _j.dumps({{"b64": _b64.b64encode(_raw).decode()}}))
         }
         return handle
 
-    def close(self, handle):
-        info = self._handles.pop(handle, None)
+    def _flush(self, info):
         if info and info["dirty"]:
             b64 = base64.b64encode(bytes(info["data"])).decode()
             self._exec_json(f"""
@@ -157,6 +160,23 @@ with open('{_esc(info["path"])}', 'wb') as _f:
     _f.write(_data)
 print('{_MARKER}' + _j.dumps({{"ok": True, "size": len(_data)}}))
 """)
+            info["dirty"] = False
+
+    def close(self, handle):
+        self._flush(self._handles.pop(handle, None))
+
+    def fsync(self, handle):
+        self._flush(self._handle(handle))
+
+    def fstat(self, handle):
+        info = self._handle(handle)
+        return SFTPAttrs(size=len(info["data"]), permissions=0o100644)
+
+    def _handle(self, handle):
+        info = self._handles.get(handle)
+        if not info:
+            raise SFTPError(asyncssh.FX_FAILURE, "Invalid handle")
+        return info
 
     def read(self, handle, offset, length):
         info = self._handles.get(handle)
@@ -214,6 +234,18 @@ print('{_MARKER}' + _j.dumps({{"ok": True}}))
 
     def realpath(self, path):
         return _norm(path).encode() if isinstance(path, str) else _norm(path.decode())
+
+    def posix_rename(self, oldpath, newpath):
+        return self.rename(oldpath, newpath)
+
+    # Not on the canister's file system; refused, never done on this machine.
+    def _unsupported(self, *args, **kwargs):
+        raise asyncssh.SFTPOpUnsupported("Not supported by the canister file system")
+
+    setstat = lsetstat = fsetstat = _unsupported
+    statvfs = fstatvfs = _unsupported
+    link = symlink = readlink = _unsupported
+    open56 = _unsupported
 
 
 # -- utility functions --
