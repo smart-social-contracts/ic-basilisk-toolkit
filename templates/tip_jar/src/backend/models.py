@@ -51,10 +51,11 @@ class TipMessage(Entity):
 
 
 class SecretNote(Entity):
-    """An encrypted note that only the canister owner can read.
+    """A note that ``read_secret_notes`` returns to the canister's controllers.
 
-    Demonstrates vetKeys on-chain encryption.  The note text is stored
-    encrypted; only the controller can decrypt via ``read_secret_notes``.
+    The text is stored XOR-ed with a key that is a constant in the source, so
+    it protects nothing; it only shows the API. Real secret notes need a key
+    from vetKeys.
     """
 
     sender_name = String(max_length=100)
