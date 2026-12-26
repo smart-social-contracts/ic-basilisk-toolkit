@@ -117,6 +117,16 @@ def test_the_tip_jar_turns_browse_off():
         assert "__browse__" not in did.read_text(), did
 
 
+def test_the_file_registry_folder_only_points_to_its_repository():
+    """The registry is kept in its own repository; this folder holds no copy of its code."""
+    folder = ROOT / "templates" / "file_registry"
+    assert sorted(p.name for p in folder.iterdir()) == ["README.md"]
+    assert (
+        "https://github.com/smart-social-contracts/file-registry"
+        in (folder / "README.md").read_text()
+    )
+
+
 def wasm_metadata(wasm: bytes) -> dict:
     """The method metadata basilisk writes into the wasm: one JSON object, keys sorted, from `{"lifecycle":`."""
     at = wasm.find(b'{"lifecycle":')

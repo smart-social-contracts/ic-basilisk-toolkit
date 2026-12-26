@@ -231,11 +231,14 @@ Type `:help` inside the shell for full command reference, or see the [tip_jar te
 
 ## Templates
 
-Full-stack example canisters, each deployable as-is:
+Example canisters to start your own project from. They show how the toolkit fits together;
+read a template's README, and its code, before you deploy it with your own identity.
 
-- [**Tip Jar**](templates/tip_jar) — crypto donations in ckBTC / ckETH / ckUSDC / ICP with live exchange rates, encrypted messages, donor leaderboard. [Live](https://ox2q2-saaaa-aaaau-agj7a-cai.icp0.io/).
-- [**File Registry**](templates/file_registry) — general-purpose on-chain file storage with HTTP serving, CORS, chunked upload for large WASMs, and per-namespace ACLs. [Live](https://oe3kv-3aaaa-aaaac-qgmzq-cai.icp0.io/).
+- [**Tip Jar**](templates/tip_jar) — crypto donations in ckBTC / ckETH / ckUSDC / ICP with live exchange rates, messages and a donor leaderboard.
 - [**Todo List**](templates/todo_list) — multi-user todo lists with sandboxed REPL and Cedar owner-only authorization, built on `SecureEntity`. Backend-only; the smallest secure-ORM example.
+
+The file registry, which used to be a template here, has its own repository:
+[smart-social-contracts/file-registry](https://github.com/smart-social-contracts/file-registry).
 
 ## Website
 
