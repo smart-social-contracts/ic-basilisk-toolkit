@@ -227,14 +227,14 @@ ssh -p 2222 localhost
 </td></tr>
 </table>
 
-Type `:help` inside the shell for full command reference, or see the [tip_jar template](templates/tip_jar) for a working example project.
+Type `:help` inside the shell for full command reference, or see the [todo_list template](templates/todo_list) for a working example project.
 
 ## Templates
 
 Example canisters to start your own project from. They show how the toolkit fits together;
 read a template's README, and its code, before you deploy it with your own identity.
 
-- [**Tip Jar**](templates/tip_jar) — crypto donations in ckBTC / ckETH / ckUSDC / ICP with live exchange rates, messages and a donor leaderboard.
+- [**Tip Jar**](templates/tip_jar) — being rewritten for the current toolkit; it comes back in a later release.
 - [**Todo List**](templates/todo_list) — multi-user todo lists with sandboxed REPL and Cedar owner-only authorization, built on `SecureEntity`. Backend-only; the smallest secure-ORM example.
 
 The file registry, which used to be a template here, has its own repository:
