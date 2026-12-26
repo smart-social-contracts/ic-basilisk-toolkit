@@ -99,27 +99,23 @@ Cedar at runtime to allow read access to lists marked `public`:
 
 ```bash
 # Alice creates a public list
-icp canister call todo_list __shell__ '("lst = TodoList.create(title='"'"'groceries'"'"'); lst.public = True")'
+icp canister call todo_list __shell__ '("lst = TodoList.create(title='"'"'groceries'"'"'); lst.public = True")' --identity alice
 
 # Bob cannot see it yet (owner-only)
-icp identity default bob
-icp canister call todo_list __shell__ '("print(repr([x.title for x in TodoList.instances()]))")'
+icp canister call todo_list __shell__ '("print(repr([x.title for x in TodoList.instances()]))")' --identity bob
 # → []
 
 # Alice enables runtime public-read policies
-icp identity default alice
-icp canister call todo_list enable_public_read '(true)'
+icp canister call todo_list enable_public_read '(true)' --identity alice
 
 # Verify policies loaded
 icp canister call todo_list __cedar__ '("{\"action\": \"policies\"}")' --query
 
 # Bob can now read (but not write) public lists
-icp identity default bob
-icp canister call todo_list __shell__ '("print(repr([x.title for x in TodoList.instances()]))")'
+icp canister call todo_list __shell__ '("print(repr([x.title for x in TodoList.instances()]))")' --identity bob
 
 # Disable again
-icp identity default alice
-icp canister call todo_list enable_public_read '(false)'
+icp canister call todo_list enable_public_read '(false)' --identity alice
 ```
 
 Custom policy source lives in `src/cedar_extra.py`. Edit it, redeploy, then toggle
@@ -127,16 +123,15 @@ with `enable_public_read` — no Cedar file bundling required at runtime.
 
 ## Two identities (cross-user test)
 
-Each user is an **icp** identity; the default identity is the caller:
+Each user is an **icp** identity. Choose the caller with `--identity` on each call, so
+your default identity stays as it is:
 
 ```bash
 icp identity new alice
-icp identity default alice
-icp canister call todo_list __shell__ '("lst = TodoList.create(title='"'"'mine'"'"'); print(lst.id)")'
+icp canister call todo_list __shell__ '("lst = TodoList.create(title='"'"'mine'"'"'); print(lst.id)")' --identity alice
 
 icp identity new bob
-icp identity default bob
-icp canister call todo_list __shell__ '("lst = TodoList.load('"'"'1'"'"'); lst.title = '"'"'stolen'"'"'")'
+icp canister call todo_list __shell__ '("lst = TodoList.load('"'"'1'"'"'); lst.title = '"'"'stolen'"'"'")' --identity bob
 # Expect: PermissionError / Cedar denied
 ```
 
