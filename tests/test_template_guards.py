@@ -1,4 +1,4 @@
-"""Checks on the templates as they are committed.
+"""Checks on the templates, and on the tests, the sdist and the docs, as they are committed.
 
 basilisk's build reads the ``.py`` files of an entry folder in name order, extracts every ``@query`` / ``@update``
 method, and keeps the first declaration of each name. A guarded method declared again without its guard in a file
@@ -7,6 +7,7 @@ order (no build needed).
 """
 
 import ast
+import importlib
 from pathlib import Path
 
 import pytest
@@ -89,12 +90,42 @@ def test_the_todo_list_has_no_browse_and_needs_a_basilisk_that_guards_it():
     assert "ic-basilisk>=0.15.2" in requirements
 
 
-def test_the_todo_list_smoke_test_never_sets_the_default_identity():
-    """It calls as another identity with --identity, so a failure cannot leave the default switched."""
-    tree = ast.parse((TODO_LIST / "scripts" / "test_local.py").read_text())
-    for node in ast.walk(tree):
+PYTHON_FILES = sorted(
+    p
+    for p in [*(ROOT / "tests").glob("*.py"), *(ROOT / "templates").rglob("*.py")]
+    if ".basilisk" not in p.parts
+)
+
+
+@pytest.mark.parametrize("path", PYTHON_FILES, ids=lambda p: str(p.relative_to(ROOT)))
+def test_no_script_sets_the_default_identity(path):
+    """Tests and template scripts call as another identity with --identity, so a failure cannot leave it switched."""
+    for node in ast.walk(ast.parse(path.read_text())):
         if isinstance(node, ast.List):
             words = [e.value for e in node.elts if isinstance(e, ast.Constant)]
-            assert words[:3] != ["icp", "identity", "default"] or len(node.elts) == 3, (
-                f"line {node.lineno} sets the default identity"
-            )
+            assert (
+                words[:3] != ["icp", "identity", "default"] or len(node.elts) == 3
+            ), f"line {node.lineno} sets the default identity"
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["tests.conftest", "tests.test_fx", "tests.test_vetkeys", "tests.test_wallet"],
+)
+def test_the_canister_tests_default_to_the_local_test_canister(module, monkeypatch):
+    """A live network is used only when BASILISK_TEST_NETWORK names it."""
+    monkeypatch.delenv("BASILISK_TEST_NETWORK", raising=False)
+    monkeypatch.delenv("BASILISK_TEST_CANISTER", raising=False)
+    mod = importlib.import_module(module)
+    assert (mod._get_network(), mod._get_canister()) == ("local", "shell_test")
+
+
+def test_the_sdist_ships_no_tests():
+    """They need the repository (tests/test_canister, scripts/, templates/): they run from a checkout."""
+    assert "prune tests" in (ROOT / "MANIFEST.in").read_text().splitlines()
+
+
+def test_the_docs_name_the_basilisk_that_keeps_browse_for_controllers():
+    doc = (ROOT / "docs" / "SCHEMA_UPGRADE_CHECKING.md").read_text()
+    assert "ic-basilisk>=0.15.2" in doc
+    assert "public by default" not in doc

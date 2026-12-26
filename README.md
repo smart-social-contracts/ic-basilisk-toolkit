@@ -293,6 +293,10 @@ PYTHONPATH=. python -m pytest tests/test_tasks.py -v -m "not mainnet" -o addopts
 icp network stop
 ```
 
+Without those variables the canister tests use `shell_test` on the local network, and skip
+when they cannot reach it: a bare `pytest` never calls a live canister. The tests never change
+the default icp identity.
+
 Tests marked `mainnet` call canisters that only IC mainnet has: the exchange rate
 canister (`tests/test_fx.py`) and the ckBTC, ckUSDC and ckETH ledgers and indexes
 (`tests/test_wallet_shell.py`). The workflow leaves them out. To run them by hand,

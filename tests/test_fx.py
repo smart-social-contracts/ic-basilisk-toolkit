@@ -19,15 +19,14 @@ marked `mainnet`.
 Configuration:
     Set environment variables or use defaults:
         BASILISK_TEST_CANISTER  — canister ID (default: shell_test)
-        BASILISK_TEST_NETWORK   — network (default: ic)
+        BASILISK_TEST_NETWORK   — network (default: local)
 
 Usage:
-    # Against mainnet test canister:
-    pytest tests/test_fx.py -v
+    # On the local test canister (README.md, "IC tests"); the `mainnet` tests need mainnet's XRC:
+    pytest tests/test_fx.py -v -m "not mainnet"
 
-    # Against local replica:
-    cd basilisk/tests/test_canister && icp network start -d
-    BASILISK_TEST_NETWORK=local pytest tests/test_fx.py -v
+    # On a mainnet canister you control:
+    BASILISK_TEST_NETWORK=ic BASILISK_TEST_CANISTER=<canister-id> pytest tests/test_fx.py -v
 """
 
 import json
@@ -80,7 +79,7 @@ def _get_canister():
 
 
 def _get_network():
-    return os.environ.get("BASILISK_TEST_NETWORK", "ic")
+    return os.environ.get("BASILISK_TEST_NETWORK", "local")
 
 
 # ---------------------------------------------------------------------------

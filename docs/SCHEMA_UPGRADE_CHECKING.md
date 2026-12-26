@@ -8,6 +8,10 @@ basilisk check-upgrade --canister my_app --network local
 
 ## Example: Full Test Workflow
 
+> **`browse` needs ic-basilisk 0.15.2 or later.** From 0.15.2, `__browse__` answers the canister's
+> controllers only. Before 0.15.2 it answers every caller, with all of the canister's stable data.
+> Pin `ic-basilisk>=0.15.2` in a canister that turns `browse` on.
+
 ```python
 # src/main.py
 from basilisk import query, update, text, nat64, void, init, ic, StableBTreeMap
@@ -139,7 +143,8 @@ The upgrade is rejected, the canister remains on the previous version, and no da
 
 ## Data Browsing (read-only)
 
-Canisters with `__basilisk_features__ = ["browse"]` expose a `__browse__` query endpoint for instant, free, read-only data access:
+Canisters with `__basilisk_features__ = ["browse"]` expose a `__browse__` query endpoint for instant, read-only data access
+by the canister's controllers (with ic-basilisk 0.15.2 or later: see the note above):
 
 ```python
 from ic_basilisk_toolkit.shell import canister_browse, canister_schema, canister_keys, canister_get
@@ -157,4 +162,6 @@ value = canister_get("my_canister", "users", "alice", network="ic")
 result = canister_browse("items", "my_canister", network="ic", map="users", limit=50)
 ```
 
-Unlike `__shell__` (which is an `@update` call requiring consensus and controller access), `__browse__` is a `@query` — instant response, no cycles cost, and public by default.
+Unlike `__shell__` (an `@update` call, which goes through consensus), `__browse__` is a `@query`: an instant response
+at no cycles cost to the caller. Like `__shell__`, it answers controllers only, from ic-basilisk 0.15.2; before that
+version it is public.

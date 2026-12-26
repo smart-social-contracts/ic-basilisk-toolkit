@@ -147,14 +147,8 @@ class TestNonControllerRejection:
             text=True,
         )
         yield
-        # Cleanup: switch back to default identity
-        # (the original identity is restored by switching away from temp)
-        subprocess.run(
-            ["icp", "identity", "default", "ci-deploy"],
-            capture_output=True,
-            text=True,
-        )
-        # Remove temp identity
+        # Remove temp identity. The calls name it with --identity, so the
+        # default identity was never changed and is left as it is.
         subprocess.run(
             ["icp", "identity", "delete", self.TEMP_IDENTITY],
             capture_output=True,
