@@ -4,7 +4,8 @@ from basilisk import StableBTreeMap, init, post_upgrade, query, text, update
 from ic_python_db import Boolean, Database, Entity, ManyToOne, OneToMany, String
 from ic_basilisk_toolkit.secure_orm import SecureEntity, setup_secure_orm
 
-__basilisk_features__ = ["browse"]
+# No built-in __browse__: the lists are owner-only, and __browse__ shows every stable structure.
+__basilisk_features__ = []
 
 storage = StableBTreeMap[str, str](
     memory_id=1, max_key_size=100, max_value_size=10000,

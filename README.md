@@ -227,15 +227,18 @@ ssh -p 2222 localhost
 </td></tr>
 </table>
 
-Type `:help` inside the shell for full command reference, or see the [tip_jar template](templates/tip_jar) for a working example project.
+Type `:help` inside the shell for full command reference, or see the [todo_list template](templates/todo_list) for a working example project.
 
 ## Templates
 
-Full-stack example canisters, each deployable as-is:
+Example canisters to start your own project from. They show how the toolkit fits together;
+read a template's README, and its code, before you deploy it with your own identity.
 
-- [**Tip Jar**](templates/tip_jar) — crypto donations in ckBTC / ckETH / ckUSDC / ICP with live exchange rates, encrypted messages, donor leaderboard. [Live](https://ox2q2-saaaa-aaaau-agj7a-cai.icp0.io/).
-- [**File Registry**](templates/file_registry) — general-purpose on-chain file storage with HTTP serving, CORS, chunked upload for large WASMs, and per-namespace ACLs. [Live](https://oe3kv-3aaaa-aaaac-qgmzq-cai.icp0.io/).
+- [**Tip Jar**](templates/tip_jar) — being rewritten for the current toolkit; it comes back in a later release.
 - [**Todo List**](templates/todo_list) — multi-user todo lists with sandboxed REPL and Cedar owner-only authorization, built on `SecureEntity`. Backend-only; the smallest secure-ORM example.
+
+The file registry, which used to be a template here, has its own repository:
+[smart-social-contracts/file-registry](https://github.com/smart-social-contracts/file-registry).
 
 ## Website
 
@@ -289,6 +292,10 @@ export BASILISK_TEST_CANISTER=$(icp canister status shell_test --id-only) BASILI
 PYTHONPATH=. python -m pytest tests/test_tasks.py -v -m "not mainnet" -o addopts=
 icp network stop
 ```
+
+Without those variables the canister tests use `shell_test` on the local network, and skip
+when they cannot reach it: a bare `pytest` never calls a live canister. The tests never change
+the default icp identity.
 
 Tests marked `mainnet` call canisters that only IC mainnet has: the exchange rate
 canister (`tests/test_fx.py`) and the ckBTC, ckUSDC and ckETH ledgers and indexes

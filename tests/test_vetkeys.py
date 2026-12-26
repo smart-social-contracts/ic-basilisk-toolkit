@@ -14,18 +14,18 @@ Tests are organized in layers:
 
 Configuration:
     Set environment variables or use defaults:
-        BASILISK_TEST_CANISTER  — canister ID (default from conftest)
-        BASILISK_TEST_NETWORK   — network (default: ic)
+        BASILISK_TEST_CANISTER  — canister name or ID (default: shell_test)
+        BASILISK_TEST_NETWORK   — network (default: local)
 
 Usage:
     # Unit tests only (no canister needed):
     pytest tests/test_vetkeys.py -v -k "Unit"
 
-    # Full integration tests against live canister:
+    # Integration tests on the local test canister (dfx_test_key; README.md, "IC tests"):
     pytest tests/test_vetkeys.py -v
 
-    # Against local replica with dfx_test_key:
-    BASILISK_TEST_NETWORK=local pytest tests/test_vetkeys.py -v
+    # On a mainnet canister you control (test_key_1):
+    BASILISK_TEST_NETWORK=ic BASILISK_TEST_CANISTER=<canister-id> pytest tests/test_vetkeys.py -v
 """
 
 import json
@@ -49,11 +49,11 @@ _TEST_CANISTER_DIR = os.path.join(os.path.dirname(__file__), "test_canister")
 
 
 def _get_canister():
-    return os.environ.get("BASILISK_TEST_CANISTER", "ru4ga-siaaa-aaaai-q7f3a-cai")
+    return os.environ.get("BASILISK_TEST_CANISTER", "shell_test")
 
 
 def _get_network():
-    return os.environ.get("BASILISK_TEST_NETWORK", "ic")
+    return os.environ.get("BASILISK_TEST_NETWORK", "local")
 
 
 def _vetkey_name():

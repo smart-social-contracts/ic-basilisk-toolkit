@@ -4,3 +4,5 @@ include requirements-dev.txt
 include pyproject.toml
 include setup.cfg
 include ic_basilisk_toolkit/py.typed
+# The tests need the repository (tests/test_canister, scripts/, templates/, icp): run them from a checkout.
+prune tests

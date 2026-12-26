@@ -1,18 +1,22 @@
 """
 Shared pytest fixtures for Basilisk Toolkit integration tests.
 
-These tests run against a LIVE canister — they are integration tests,
+These tests run against a deployed canister — they are integration tests,
 not unit tests. This is intentional: mocks won't catch real issues with
 Candid encoding, memfs edge cases, or timer callbacks.
 
-Configuration:
-    Set environment variables or use defaults:
-        BASILISK_TEST_CANISTER  — canister ID (default: ru4ga-siaaa-aaaai-q7f3a-cai)
-        BASILISK_TEST_NETWORK   — network (default: ic)
+By default they use the shell_test canister of tests/test_canister on a local
+network (see "IC tests" in README.md for how to deploy it). The canister tests
+skip when they cannot reach it.
 
-Usage:
-    pytest tests/ -v
-    pytest tests/test_shell.py -v -k "test_simple_print"
+Configuration (environment variables):
+    BASILISK_TEST_CANISTER  — canister name or ID (default: shell_test, found
+                              through ICP_PROJECT_ROOT=tests/test_canister)
+    BASILISK_TEST_NETWORK   — network (default: local). A live network is used
+                              only when it is named here, with a
+                              BASILISK_TEST_CANISTER you control.
+
+The tests never change the default icp identity.
 """
 
 import os
@@ -37,10 +41,8 @@ from ic_basilisk_toolkit.shell import (
 # Configuration
 # ---------------------------------------------------------------------------
 
-DEFAULT_CANISTER = (
-    "ru4ga-siaaa-aaaai-q7f3a-cai"  # Dedicated Basilisk Toolkit test canister
-)
-DEFAULT_NETWORK = "ic"
+DEFAULT_CANISTER = "shell_test"  # the canister of tests/test_canister
+DEFAULT_NETWORK = "local"
 
 
 def _get_canister():

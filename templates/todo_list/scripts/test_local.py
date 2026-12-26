@@ -19,17 +19,21 @@ def run(cmd: list[str], *, check: bool = True) -> str:
     return out
 
 
-def icp_call(method: str, arg: str) -> str:
-    return run(["icp", "canister", "call", CANISTER, method, arg])
+def icp_call(method: str, arg: str, identity: str | None = None) -> str:
+    """Call as ``identity``, or as the default identity. The default is never changed."""
+    cmd = ["icp", "canister", "call", CANISTER, method, arg]
+    if identity:
+        cmd += ["--identity", identity]
+    return run(cmd)
 
 
 def icp_call_query(method: str, arg: str) -> str:
     return run(["icp", "canister", "call", CANISTER, method, arg, "--query"])
 
 
-def shell(code: str) -> str:
+def shell(code: str, identity: str | None = None) -> str:
     escaped = code.replace("\\", "\\\\").replace('"', '\\"')
-    return icp_call("__shell__", f'("{escaped}")')
+    return icp_call("__shell__", f'("{escaped}")', identity)
 
 
 def clean_icp_output(text: str) -> str:
@@ -62,10 +66,6 @@ def icp_identity_principals() -> dict[str, str]:
         if len(parts) >= 2:
             mapping[parts[0]] = parts[1]
     return mapping
-
-
-def icp_use(name: str) -> None:
-    run(["icp", "identity", "default", name])
 
 
 def icp_other_identity(current: str) -> str | None:
@@ -149,14 +149,14 @@ def main() -> int:
         print("SKIP cross-user test (need a second icp identity: icp identity new bob)")
     else:
         print(f"== {other} denied on update ==")
-        icp_use(other)
         deny = shell(
             f"try:\n"
             f"    lst = TodoList.load('{list_id}')\n"
             f"    lst.title = 'hacked'\n"
             f"    print('unexpected success')\n"
             f"except Exception as e:\n"
-            f"    print(repr(str(e)))"
+            f"    print(repr(str(e)))",
+            identity=other,
         )
         deny_body = unwrap_candid(deny)
         print(deny_body)
@@ -164,20 +164,17 @@ def main() -> int:
             print("FAIL: expected Cedar denial")
             return 1
         print("PASS: cross-user update denied")
-        icp_use(owner_identity)
 
         print("== runtime public-read policy demo ==")
         print("  (public list exists but extra policies not loaded yet)")
-        icp_use(other)
         bob_before = parse_repr_list(
-            shell("print(repr([{'id': x.id} for x in TodoList.instances()]))")
+            shell("print(repr([{'id': x.id} for x in TodoList.instances()]))", identity=other)
         )
         print(f"  bob instances before enable: {bob_before}")
         if bob_before:
             print("FAIL: bob should not see private/public list before enable_public_read")
             return 1
 
-        icp_use(owner_identity)
         enable_out = unwrap_candid(icp_call("enable_public_read", "(true)"))
         print(f"  enable_public_read(true): {enable_out}")
         if "ok': True" not in enable_out.replace(" ", "") and '"ok":true' not in enable_out.lower():
@@ -190,9 +187,8 @@ def main() -> int:
             return 1
         print("  __cedar__: extra public-read policies loaded")
 
-        icp_use(other)
         bob_after = parse_repr_list(
-            shell("print(repr([{'id': x.id} for x in TodoList.instances()]))")
+            shell("print(repr([{'id': x.id} for x in TodoList.instances()]))", identity=other)
         )
         print(f"  bob instances after enable: {bob_after}")
         if not bob_after or bob_after[0]["id"] != list_id:
@@ -205,7 +201,8 @@ def main() -> int:
             f"    lst.title = 'hacked by bob'\n"
             f"    print('unexpected write success')\n"
             f"except Exception as e:\n"
-            f"    print(repr(str(e)))"
+            f"    print(repr(str(e)))",
+            identity=other,
         )
         deny_body = unwrap_candid(deny_read_write)
         print(f"  bob write denied: {deny_body}")
@@ -213,21 +210,17 @@ def main() -> int:
             print("FAIL: bob should still be denied on write")
             return 1
 
-        icp_use(owner_identity)
         disable_out = unwrap_candid(icp_call("enable_public_read", "(false)"))
         print(f"  enable_public_read(false): {disable_out}")
 
-        icp_use(other)
         bob_final = parse_repr_list(
-            shell("print(repr([{'id': x.id} for x in TodoList.instances()]))")
+            shell("print(repr([{'id': x.id} for x in TodoList.instances()]))", identity=other)
         )
         print(f"  bob instances after disable: {bob_final}")
         if bob_final:
             print("FAIL: bob should not see list after public read disabled")
             return 1
         print("PASS: runtime public-read policy toggle")
-
-        icp_use(owner_identity)
 
     print("== add item ==")
     print(unwrap_candid(shell(

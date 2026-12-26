@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.6.3
+## 0.6.4
+
+0.6.3 was not published. 0.6.4 has its code; what changed is in the repository's templates, tests and docs (below).
 
 **`basilisk sshd` needs `--authorized-keys FILE` (for example `~/.ssh/authorized_keys`): the public keys that may log in. It does not start without one.**
 
@@ -38,9 +40,15 @@ A scope key made with CryptoService.init_scope or %crypto init in 0.6.2 or earli
 - `SecureORM.shell` keeps at most 7 sandboxes, closing the one used longest ago; the anonymous principal gets none; a sandbox whose budget ran out starts again on the next call.
 - Creating a row checks `entity.update` on every parent it names; deleting a row checks `entity.delete` on each child first.
 
+### templates
+
+- `templates/file_registry` and `templates/tip_jar` hold only a README. The file registry has its own repository, [smart-social-contracts/file-registry](https://github.com/smart-social-contracts/file-registry); the Tip Jar example is being rewritten and comes back in a later release.
+- todo_list: `browse` is off, it needs ic-basilisk 0.15.2 or later, and its smoke test calls the second identity with `--identity` instead of switching the default one.
+
 ### Other
 
 - TaskManager arms each task once.
 - Cedar uids escape the ids they hold.
 - The vendored sandbox host refuses a non-finite number in a field with declared limits.
 - CI: the release, test and lint workflows use actions pinned by commit and check out with a read-only token; the release tools are pinned by version.
+- The tests default to the local test canister and never change the default icp identity. The sdist no longer includes them: run them from a checkout.

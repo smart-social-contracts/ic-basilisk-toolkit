@@ -1,18 +1,13 @@
-"""The guarded methods of the templates are the ones the built canister exposes.
+"""Checks on the templates, and on the tests, the sdist and the docs, as they are committed.
 
-basilisk's build reads the ``.py`` files of the entry folder in name order, extracts every ``@query`` / ``@update``
+basilisk's build reads the ``.py`` files of an entry folder in name order, extracts every ``@query`` / ``@update``
 method, and keeps the first declaration of each name. A guarded method declared again without its guard in a file
-read earlier would be the one built, open to every caller. These tests read the method metadata as the build makes it:
-from basilisk's own extraction in the build's order (no build needed), and from a built wasm when
-BASILISK_TEMPLATE_WASM names a template.
+read earlier would be the one built, open to every caller. The first check reads the declarations in the build's
+order (no build needed).
 """
 
 import ast
-import json
-import os
-import shutil
-import subprocess
-import sys
+import importlib
 from pathlib import Path
 
 import pytest
@@ -22,21 +17,6 @@ ENTRY_FOLDERS = sorted(
     {p.parent for p in (ROOT / "templates").glob("*/src/**/main.py")}
     | {ROOT / "tests/test_canister/src"}
 )
-TIP_JAR = ROOT / "templates" / "tip_jar"
-CONTROLLERS_ONLY = {
-    name: "guard_against_non_controllers"
-    for name in (
-        "withdraw",
-        "read_secret_notes",
-        "read_file_endpoint",
-        "list_files",
-        "write_file_endpoint",
-        "download_page",
-        "start_fx_timer",
-        "schedule_once",
-        "__shell__",
-    )
-}
 
 
 def declared(folder: Path) -> dict[str, list[tuple[str, object]]]:
@@ -77,85 +57,75 @@ def test_no_method_is_declared_twice_and_every_guard_is_a_plain_name(folder):
         ), f"{file}: {name}'s guard is not a plain name"
 
 
-def built_metadata_from_source(folder: Path) -> dict[str, dict]:
-    """The methods as basilisk's build keeps them: its own extraction over the entry folder's files in name order,
-    the first of each name."""
-    extract = pytest.importorskip(
-        "basilisk.wasm_manipulator"
-    ).extract_methods_from_python
-    source = "\n".join(p.read_text() for p in sorted(folder.glob("*.py")))
-    kept = {}
-    for m in extract(source)[0]:
-        kept.setdefault(m["name"], m)
-    return kept
+@pytest.mark.parametrize("name", ["file_registry", "tip_jar"])
+def test_a_withdrawn_template_keeps_only_its_readme(name):
+    """No code of these is kept here: file_registry has its own repository, tip_jar is being rewritten."""
+    folder = ROOT / "templates" / name
+    assert sorted(p.name for p in folder.iterdir()) == ["README.md"]
 
 
-def test_the_tip_jar_build_keeps_the_guard_of_its_controller_only_methods():
-    methods = built_metadata_from_source(TIP_JAR / "src" / "backend")
-    assert {
-        name: (methods.get(name) or {}).get("guard") for name in CONTROLLERS_ONLY
-    } == CONTROLLERS_ONLY
+def test_the_file_registry_readme_points_to_its_repository():
+    readme = (ROOT / "templates" / "file_registry" / "README.md").read_text()
+    assert "https://github.com/smart-social-contracts/file-registry" in readme
 
 
-def test_the_tip_jar_turns_browse_off():
-    """basilisk's __browse__ answers every caller with the stable memory, the notes included."""
-    tree = ast.parse((TIP_JAR / "src" / "backend" / "main.py").read_text())
-    features = next(
-        ast.literal_eval(n.value)
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Assign)
-        and any(
+TODO_LIST = ROOT / "templates" / "todo_list"
+
+
+def basilisk_features(main_py: Path) -> list:
+    """The module's ``__basilisk_features__`` list, as the build reads it ([] when absent)."""
+    for node in ast.parse(main_py.read_text()).body:
+        if isinstance(node, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id == "__basilisk_features__"
-            for t in n.targets
-        )
-    )
-    assert "browse" not in features
-    for did in (
-        TIP_JAR / "tip_jar_backend.did",
-        TIP_JAR / "src" / "backend" / "tip_jar_backend.did",
-    ):
-        assert "__browse__" not in did.read_text(), did
+            for t in node.targets
+        ):
+            return ast.literal_eval(node.value)
+    return []
 
 
-def wasm_metadata(wasm: bytes) -> dict:
-    """The method metadata basilisk writes into the wasm: one JSON object, keys sorted, from `{"lifecycle":`."""
-    at = wasm.find(b'{"lifecycle":')
-    assert at >= 0, "no method metadata in the wasm"
-    return json.JSONDecoder().raw_decode(wasm[at:].decode("utf-8", "replace"))[0]
+def test_the_todo_list_has_no_browse_and_needs_a_basilisk_that_guards_it():
+    """The lists are owner-only, and __browse__ shows every stable structure (controllers only from basilisk 0.15.2)."""
+    assert "browse" not in basilisk_features(TODO_LIST / "src" / "main.py")
+    requirements = (TODO_LIST / "requirements.txt").read_text().split()
+    assert "ic-basilisk>=0.15.2" in requirements
 
 
-@pytest.mark.skipif(
-    not os.path.isfile(os.environ.get("BASILISK_TEMPLATE_WASM", "")),
-    reason="BASILISK_TEMPLATE_WASM names no template to build on",
+PYTHON_FILES = sorted(
+    p
+    for p in [*(ROOT / "tests").glob("*.py"), *(ROOT / "templates").rglob("*.py")]
+    if ".basilisk" not in p.parts
 )
-def test_the_built_tip_jar_guards_its_controller_only_methods(tmp_path):
-    work = tmp_path / "tip_jar"
-    shutil.copytree(
-        TIP_JAR,
-        work,
-        ignore=shutil.ignore_patterns(".basilisk", "node_modules", ".icp"),
-    )
-    subprocess.run(
-        [sys.executable, "-m", "basilisk", "tip_jar_backend", "src/backend/main.py"],
-        cwd=work,
-        check=True,
-        capture_output=True,
-        timeout=600,
-        env={
-            **os.environ,
-            "CANISTER_CANDID_PATH": "./tip_jar_backend.did",
-            "PYTHONHASHSEED": "0",
-        },
-    )
-    meta = wasm_metadata(
-        (work / ".basilisk" / "tip_jar_backend" / "tip_jar_backend.wasm").read_bytes()
-    )
-    guards = {m["name"]: m.get("guard") for m in meta["methods"]}
-    for name, guard in CONTROLLERS_ONLY.items():
-        assert (
-            guards.get(name) == guard
-        ), f"{name} is built with guard {guards.get(name)!r}"
-    assert "__browse__" not in guards
-    assert (work / "tip_jar_backend.did").read_text() == (
-        TIP_JAR / "tip_jar_backend.did"
-    ).read_text(), "the committed tip_jar_backend.did is not what the build writes"
+
+
+@pytest.mark.parametrize("path", PYTHON_FILES, ids=lambda p: str(p.relative_to(ROOT)))
+def test_no_script_sets_the_default_identity(path):
+    """Tests and template scripts call as another identity with --identity, so a failure cannot leave it switched."""
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.List):
+            words = [e.value for e in node.elts if isinstance(e, ast.Constant)]
+            assert (
+                words[:3] != ["icp", "identity", "default"] or len(node.elts) == 3
+            ), f"line {node.lineno} sets the default identity"
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["tests.conftest", "tests.test_fx", "tests.test_vetkeys", "tests.test_wallet"],
+)
+def test_the_canister_tests_default_to_the_local_test_canister(module, monkeypatch):
+    """A live network is used only when BASILISK_TEST_NETWORK names it."""
+    monkeypatch.delenv("BASILISK_TEST_NETWORK", raising=False)
+    monkeypatch.delenv("BASILISK_TEST_CANISTER", raising=False)
+    mod = importlib.import_module(module)
+    assert (mod._get_network(), mod._get_canister()) == ("local", "shell_test")
+
+
+def test_the_sdist_ships_no_tests():
+    """They need the repository (tests/test_canister, scripts/, templates/): they run from a checkout."""
+    assert "prune tests" in (ROOT / "MANIFEST.in").read_text().splitlines()
+
+
+def test_the_docs_name_the_basilisk_that_keeps_browse_for_controllers():
+    doc = (ROOT / "docs" / "SCHEMA_UPGRADE_CHECKING.md").read_text()
+    assert "ic-basilisk>=0.15.2" in doc
+    assert "public by default" not in doc
